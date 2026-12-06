@@ -1,0 +1,234 @@
+import LightwellApple
+import LightwellCore
+import SwiftUI
+
+struct AccountSettingsSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var cacheBytes: Int64 = 0
+    @State private var showClearCacheConfirm = false
+    @State private var accountToRemove: ServerAccount?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let account = appState.activeAccount {
+                    activeProfileSection(account)
+                    serverStatusSection(account)
+                }
+
+                uploadSection
+
+                accountsSection
+
+                storageAndCacheSection
+
+                aboutSection
+            }
+            .navigationTitle("Account & Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .task {
+                cacheBytes = await appState.imagePipeline.diskCacheByteCount()
+                await appState.refreshActiveAccountMetadata()
+            }
+            .confirmationDialog(
+                "Clear Cached Thumbnails?",
+                isPresented: $showClearCacheConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Clear Cache", role: .destructive) {
+                    Task {
+                        await appState.imagePipeline.clearAllCaches()
+                        cacheBytes = await appState.imagePipeline.diskCacheByteCount()
+                        appState.showToast("Image cache cleared")
+                    }
+                }
+            } message: {
+                Text("Thumbnails and previews will be re-downloaded on demand from your Immich server.")
+            }
+            .confirmationDialog(
+                "Sign Out of \(accountToRemove?.hostDisplayName ?? "Server")?",
+                isPresented: Binding(
+                    get: { accountToRemove != nil },
+                    set: { if !$0 { accountToRemove = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let target = accountToRemove {
+                    Button("Sign Out", role: .destructive) {
+                        appState.signOut(accountID: target.id)
+                        accountToRemove = nil
+                        if appState.activeAccount == nil {
+                            dismiss()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func activeProfileSection(_ account: ServerAccount) -> some View {
+        Section {
+            HStack(spacing: 14) {
+                ZStack {
+                    Circle()
+                        .fill(Color.accentColor.gradient)
+                        .frame(width: 52, height: 52)
+                    Text(account.initials)
+                        .font(.headline.bold())
+                        .foregroundStyle(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(account.displayName)
+                        .font(.headline)
+                    Text(account.email)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text(account.activeServerURL.absoluteString)
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+                Spacer()
+            }
+            .padding(.vertical, 4)
+
+            if account.localServerURL != nil {
+                Toggle("Prefer Local Network URL", isOn: Binding(
+                    get: { account.preferLocalURL },
+                    set: { next in
+                        var updated = account
+                        updated.preferLocalURL = next
+                        appState.accountStore.updateAccount(updated)
+                        appState.timelineReloadToken = UUID()
+                        Task { await appState.refreshActiveAccountMetadata() }
+                    }
+                ))
+            }
+        }
+    }
+
+    private func serverStatusSection(_ account: ServerAccount) -> some View {
+        Section("Library & Server") {
+            LabeledContent("Photos", value: appState.statistics.images.formatted())
+            LabeledContent("Videos", value: appState.statistics.videos.formatted())
+
+            if let version = appState.serverAbout?.version ?? account.serverVersion {
+                LabeledContent("Immich Server", value: version)
+            }
+
+            if let storage = appState.serverStorage {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Server Storage")
+                        Spacer()
+                        Text("\(storage.diskUse) of \(storage.diskSize)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: min(max(storage.diskUsagePercentage / 100.0, 0), 1))
+                        .tint(storage.diskUsagePercentage > 85 ? .orange : .accentColor)
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    private var uploadSection: some View {
+        Section("Uploads") {
+            Button {
+                dismiss()
+                Task {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    appState.isUploadSheetPresented = true
+                }
+            } label: {
+                Label("Upload from Photo Library", systemImage: "icloud.and.arrow.up")
+            }
+
+            if !appState.uploadService.items.isEmpty {
+                LabeledContent(
+                    "Recent Uploads",
+                    value: "\(appState.uploadService.completedCount)/\(appState.uploadService.items.count)"
+                )
+            }
+        }
+    }
+
+    private var accountsSection: some View {
+        Section("Connected Servers") {
+            ForEach(appState.accountStore.accounts) { account in
+                Button {
+                    if account.id != appState.activeAccount?.id {
+                        appState.switchAccount(to: account.id)
+                        dismiss()
+                    }
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(account.displayName)
+                                .foregroundStyle(.primary)
+                            Text(account.hostDisplayName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if account.id == appState.activeAccount?.id {
+                            Image(systemName: "checkmark")
+                                .fontWeight(.semibold)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                }
+                .swipeActions(edge: .trailing) {
+                    Button("Sign Out", role: .destructive) {
+                        accountToRemove = account
+                    }
+                }
+            }
+
+            Button {
+                dismiss()
+                Task {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    appState.isAddServerSheetPresented = true
+                }
+            } label: {
+                Label("Add Immich Server", systemImage: "plus.circle")
+            }
+
+            if let active = appState.activeAccount {
+                Button("Sign Out", role: .destructive) {
+                    accountToRemove = active
+                }
+            }
+        }
+    }
+
+    private var storageAndCacheSection: some View {
+        Section("Cache") {
+            LabeledContent("Image Cache", value: ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file))
+            Button("Clear Image Cache", role: .destructive) {
+                showClearCacheConfirm = true
+            }
+        }
+    }
+
+    private var aboutSection: some View {
+        Section {
+            LabeledContent("App", value: "Lightwell 1.0")
+            LabeledContent("License", value: "Apache 2.0")
+        } header: {
+            Text("About")
+        } footer: {
+            Text("Lightwell is an independent, unofficial open-source client for self-hosted Immich servers. Not affiliated with Immich or FUTO.")
+        }
+    }
+}

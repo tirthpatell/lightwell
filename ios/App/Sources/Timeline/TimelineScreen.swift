@@ -1,0 +1,426 @@
+import LightwellApple
+import LightwellCore
+import SwiftUI
+
+/// Reusable timeline screen powering Main Photos, Albums, Favorites, People, Archive, and Trash.
+struct TimelineScreen: View {
+    @Environment(AppState.self) private var appState
+
+    let title: String
+    let filter: TimelineFilter
+    var showsAccountButton: Bool = false
+    var emptyIcon: String = "photo.on.rectangle.angled"
+    var emptyTitle: String = "No Photos"
+    var emptyMessage: String = "Photos and videos from your Immich server will appear here."
+
+    @State private var model: TimelineModel
+    @State private var showAddToAlbumSheet = false
+    @State private var showDeleteConfirm = false
+    @State private var showEmptyTrashConfirm = false
+
+    init(
+        title: String,
+        filter: TimelineFilter,
+        showsAccountButton: Bool = false,
+        emptyIcon: String = "photo.on.rectangle.angled",
+        emptyTitle: String = "No Photos",
+        emptyMessage: String = "Photos and videos from your Immich server will appear here."
+    ) {
+        self.title = title
+        self.filter = filter
+        self.showsAccountButton = showsAccountButton
+        self.emptyIcon = emptyIcon
+        self.emptyTitle = emptyTitle
+        self.emptyMessage = emptyMessage
+        _model = State(initialValue: TimelineModel(filter: filter))
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            contentView
+
+            if model.isSelecting {
+                selectionActionBar
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            if model.isSelecting {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text(model.selectedIDs.isEmpty ? "Select Items" : "\(model.selectedIDs.count) Selected")
+                        .font(.headline)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Cancel") {
+                        withAnimation(.snappy) { model.clearSelection() }
+                    }
+                }
+            } else {
+                if showsAccountButton {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            withAnimation(.snappy) { model.isSelecting = true }
+                        } label: {
+                            Text("Select")
+                        }
+                        .disabled(model.totalAssetCount == 0)
+
+                        accountAvatarButton
+                    }
+                } else {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            if model.totalAssetCount > 0 {
+                                Button {
+                                    withAnimation(.snappy) { model.isSelecting = true }
+                                } label: {
+                                    Label("Select", systemImage: "checkmark.circle")
+                                }
+                            }
+                            if filter == .trash, model.totalAssetCount > 0 {
+                                Button(role: .destructive) {
+                                    showEmptyTrashConfirm = true
+                                } label: {
+                                    Label("Empty Trash", systemImage: "trash.slash")
+                                }
+                            }
+                            Button {
+                                Task { await model.load(forceNetwork: true) }
+                            } label: {
+                                Label("Refresh", systemImage: "arrow.clockwise")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                    }
+                }
+            }
+        }
+        .task(id: "\(appState.activeAccount?.id.uuidString ?? "none")-\(appState.timelineReloadToken.uuidString)") {
+            await model.bind(
+                accountID: appState.activeAccount?.id,
+                client: appState.activeClient,
+                cache: appState.timelineCache
+            )
+        }
+        .sheet(isPresented: $showAddToAlbumSheet) {
+            AddToAlbumPickerSheet(assetIDs: Array(model.selectedIDs)) {
+                model.clearSelection()
+            }
+        }
+        .confirmationDialog(
+            filter == .trash ? "Permanently Delete Selected?" : "Move Selected to Trash?",
+            isPresented: $showDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(
+                filter == .trash ? "Delete Permanently" : "Move to Trash",
+                role: .destructive
+            ) {
+                let ids = Array(model.selectedIDs)
+                Task {
+                    do {
+                        try await model.deleteAssets(ids: ids, force: filter == .trash)
+                        model.clearSelection()
+                        appState.notifyLibraryChanged()
+                        appState.showToast(filter == .trash ? "Deleted permanently" : "Moved to Trash")
+                    } catch {
+                        appState.showToast(error.localizedDescription)
+                    }
+                }
+            }
+        }
+        .confirmationDialog(
+            "Empty Trash?",
+            isPresented: $showEmptyTrashConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Empty Trash", role: .destructive) {
+                Task {
+                    guard let client = appState.activeClient else { return }
+                    do {
+                        _ = try await client.emptyTrash()
+                        await model.load(forceNetwork: true)
+                        appState.notifyLibraryChanged()
+                        appState.showToast("Trash emptied")
+                    } catch {
+                        appState.showToast(error.localizedDescription)
+                    }
+                }
+            }
+        } message: {
+            Text("All items in Trash will be permanently deleted from your Immich server.")
+        }
+    }
+
+    @ViewBuilder
+    private var contentView: some View {
+        if let account = appState.activeAccount, let client = appState.activeClient {
+            if model.isLoadingInitial && model.buckets.isEmpty {
+                ProgressView("Loading Library…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let error = model.errorMessage, model.buckets.isEmpty {
+                ContentUnavailableView {
+                    Label("Unable to Load", systemImage: "wifi.exclamationmark")
+                } description: {
+                    Text(error)
+                } actions: {
+                    Button("Try Again") {
+                        Task { await model.load(forceNetwork: true) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else if model.buckets.isEmpty {
+                ContentUnavailableView {
+                    Label(emptyTitle, systemImage: emptyIcon)
+                } description: {
+                    Text(emptyMessage)
+                } actions: {
+                    if showsAccountButton {
+                        Button("Upload Photos") {
+                            appState.isUploadSheetPresented = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            } else {
+                TimelineCollectionView(
+                    model: model,
+                    accountID: account.id,
+                    client: client,
+                    imagePipeline: appState.imagePipeline,
+                    revision: model.revision,
+                    isSelecting: model.isSelecting,
+                    selectedIDs: model.selectedIDs,
+                    onSelectItem: { section, item in
+                        if let viewer = model.viewerContext(startingAt: section, item: item) {
+                            appState.activeViewer = viewer
+                        }
+                    },
+                    onToggleSelection: { assetID in
+                        model.toggleSelection(for: assetID)
+                    },
+                    onRefresh: {
+                        await model.load(forceNetwork: true)
+                        await appState.refreshActiveAccountMetadata()
+                    }
+                )
+                .ignoresSafeArea(edges: .bottom)
+            }
+        }
+    }
+
+    private var accountAvatarButton: some View {
+        Button {
+            appState.isAccountSheetPresented = true
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(Color.accentColor.gradient)
+                    .frame(width: 32, height: 32)
+                Text(appState.activeAccount?.initials ?? "?")
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+
+                if appState.uploadService.isUploading {
+                    Circle()
+                        .trim(from: 0, to: max(0.15, appState.uploadService.progress))
+                        .stroke(Color.green, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .frame(width: 36, height: 36)
+                }
+            }
+        }
+        .accessibilityLabel("Account and Settings")
+    }
+
+    private var selectionActionBar: some View {
+        let ids = Array(model.selectedIDs)
+        return HStack(spacing: 22) {
+            if filter == .trash {
+                Button {
+                    Task {
+                        do {
+                            try await model.restoreAssets(ids: ids)
+                            model.clearSelection()
+                            appState.notifyLibraryChanged()
+                            appState.showToast("Restored \(ids.count) item\(ids.count == 1 ? "" : "s")")
+                        } catch {
+                            appState.showToast(error.localizedDescription)
+                        }
+                    }
+                } label: {
+                    Label("Restore", systemImage: "arrow.uturn.backward")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .disabled(ids.isEmpty)
+            } else {
+                Button {
+                    Task {
+                        do {
+                            try await model.setFavorite(true, for: ids)
+                            model.clearSelection()
+                            appState.showToast("Added to Favorites")
+                        } catch {
+                            appState.showToast(error.localizedDescription)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "heart")
+                        .font(.title3)
+                }
+                .disabled(ids.isEmpty)
+                .accessibilityLabel("Favorite")
+
+                Button {
+                    showAddToAlbumSheet = true
+                } label: {
+                    Image(systemName: "rectangle.stack.badge.plus")
+                        .font(.title3)
+                }
+                .disabled(ids.isEmpty)
+                .accessibilityLabel("Add to Album")
+
+                Button {
+                    Task {
+                        do {
+                            let target: AssetVisibility = (filter == .archive) ? .timeline : .archive
+                            try await model.setVisibility(target, for: ids)
+                            model.clearSelection()
+                            appState.notifyLibraryChanged()
+                            appState.showToast(target == .archive ? "Archived" : "Unarchived")
+                        } catch {
+                            appState.showToast(error.localizedDescription)
+                        }
+                    }
+                } label: {
+                    Image(systemName: filter == .archive ? "tray.and.arrow.up" : "archivebox")
+                        .font(.title3)
+                }
+                .disabled(ids.isEmpty)
+                .accessibilityLabel(filter == .archive ? "Unarchive" : "Archive")
+            }
+
+            Button(role: .destructive) {
+                showDeleteConfirm = true
+            } label: {
+                Image(systemName: "trash")
+                    .font(.title3)
+            }
+            .disabled(ids.isEmpty)
+            .accessibilityLabel("Delete")
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 14)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+        .padding(.bottom, 18)
+    }
+}
+
+/// Reusable sheet to add one or more assets to an existing or newly created album.
+struct AddToAlbumPickerSheet: View {
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+
+    let assetIDs: [String]
+    var onComplete: () -> Void = {}
+
+    @State private var newAlbumName = ""
+    @State private var isWorking = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("New Album") {
+                    HStack {
+                        TextField("Album name", text: $newAlbumName)
+                        Button("Create") {
+                            Task { await createAndAdd() }
+                        }
+                        .disabled(newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isWorking)
+                    }
+                }
+
+                if !appState.albums.isEmpty {
+                    Section("Existing Albums") {
+                        ForEach(appState.albums) { album in
+                            Button {
+                                Task { await add(to: album) }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    if let cover = album.albumThumbnailAssetId {
+                                        AsyncAssetImage(
+                                            resourceID: cover,
+                                            variant: .thumbnail,
+                                            thumbhash: nil,
+                                            maxPixelSize: 160
+                                        )
+                                        .frame(width: 44, height: 44)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    } else {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(Color(.secondarySystemFill))
+                                            .frame(width: 44, height: 44)
+                                            .overlay(Image(systemName: "rectangle.stack").foregroundStyle(.secondary))
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(album.albumName)
+                                            .foregroundStyle(.primary)
+                                        Text("\(album.assetCount) items")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                            }
+                            .disabled(isWorking)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Add to Album")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func add(to album: Album) async {
+        guard let client = appState.activeClient else { return }
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            _ = try await client.addAssetsToAlbum(albumID: album.id, assetIDs: assetIDs)
+            await appState.refreshActiveAccountMetadata()
+            appState.showToast("Added to \(album.albumName)")
+            onComplete()
+            dismiss()
+        } catch {
+            appState.showToast(error.localizedDescription)
+        }
+    }
+
+    private func createAndAdd() async {
+        guard let client = appState.activeClient else { return }
+        let name = newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            _ = try await client.createAlbum(CreateAlbumRequest(albumName: name, assetIds: assetIDs))
+            await appState.refreshActiveAccountMetadata()
+            appState.showToast("Created \"\(name)\"")
+            onComplete()
+            dismiss()
+        } catch {
+            appState.showToast(error.localizedDescription)
+        }
+    }
+}
