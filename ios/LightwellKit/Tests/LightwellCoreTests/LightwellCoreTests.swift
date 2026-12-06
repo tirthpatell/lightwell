@@ -275,4 +275,76 @@ struct LightwellCoreTests {
         let decoded = try JSONDecoder().decode([WidgetPhotoSnapshot].self, from: data)
         #expect(decoded == [snap])
     }
+
+    @Test("Supports OCR, search suggestions, locked session, stacks, and advanced search filters")
+    func fullSearchAndParityEndpoints() async throws {
+        let transport = MockHTTPTransport { req in
+            let path = req.url!.path
+            if path.hasSuffix("/api/search/suggestions") {
+                return (200, Data(#"["Japan", null, "Canada", ""]"#.utf8))
+            }
+            if path.hasSuffix("/api/assets/asset-1/ocr") {
+                return (200, Data(#"[{"id":"o1","assetId":"asset-1","text":"KYOTO ROASTERS","boxScore":0.99,"textScore":0.98}]"#.utf8))
+            }
+            if path.hasSuffix("/api/auth/status") {
+                return (200, Data(#"{"pinCode":true,"password":true,"isElevated":false}"#.utf8))
+            }
+            if path.hasSuffix("/api/auth/session/unlock") || path.hasSuffix("/api/auth/session/lock") {
+                return (204, Data())
+            }
+            if path.hasSuffix("/api/stacks") && req.httpMethod == "POST" {
+                return (201, Data(#"{"id":"stk-1","primaryAssetId":"a1","assets":[]}"#.utf8))
+            }
+            if path.hasSuffix("/api/search/large-assets") {
+                return (200, Data(#"[]"#.utf8))
+            }
+            return (404, Data())
+        }
+
+        let client = ImmichClient(
+            baseURL: URL(string: "https://photos.example.com")!,
+            credentials: ImmichCredentials(method: .sessionToken, secret: "tok"),
+            transport: transport
+        )
+
+        let countries = try await client.fetchSearchSuggestions(type: .country)
+        #expect(countries == ["Japan", "Canada"])
+
+        let ocrBoxes = try await client.fetchAssetOCR(id: "asset-1")
+        #expect(ocrBoxes.count == 1)
+        #expect(ocrBoxes[0].text == "KYOTO ROASTERS")
+
+        let status = try await client.fetchAuthStatus()
+        #expect(status.pinCode == true)
+        #expect(status.isElevated == false)
+
+        try await client.unlockSession(pinCode: "123456")
+        try await client.lockSession()
+
+        let stack = try await client.createStack(assetIDs: ["a1", "a2"])
+        #expect(stack.id == "stk-1")
+
+        let large = try await client.fetchLargeAssets(size: 10)
+        #expect(large.isEmpty)
+
+        // Verify advanced filter fields encode cleanly
+        let metaReq = MetadataSearchRequest(
+            ocr: "receipt",
+            isFavorite: true,
+            isMotion: true,
+            isNotInAlbum: true,
+            country: "Japan",
+            make: "Fujifilm",
+            model: "X100VI",
+            lensModel: "23mm f/2",
+            rating: 5
+        )
+        let encoded = try JSONEncoder().encode(metaReq)
+        let dict = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(dict["ocr"] as? String == "receipt")
+        #expect(dict["isMotion"] as? Bool == true)
+        #expect(dict["isNotInAlbum"] as? Bool == true)
+        #expect(dict["lensModel"] as? String == "23mm f/2")
+        #expect(dict["rating"] as? Int == 5)
+    }
 }

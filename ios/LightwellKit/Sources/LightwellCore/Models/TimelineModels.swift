@@ -216,6 +216,7 @@ public enum TimelineFilter: Sendable, Equatable, Hashable {
     case favorites
     case person(id: String)
     case archive
+    case locked
     case trash
     case tag(id: String)
 
@@ -227,6 +228,7 @@ public enum TimelineFilter: Sendable, Equatable, Hashable {
         case .favorites: return "favorites"
         case .person(let id): return "person:\(id)"
         case .archive: return "archive"
+        case .locked: return "locked"
         case .trash: return "trash"
         case .tag(let id): return "tag:\(id)"
         }
@@ -267,6 +269,11 @@ public enum TimelineFilter: Sendable, Equatable, Hashable {
         case .archive:
             return [
                 URLQueryItem(name: "visibility", value: "archive"),
+                URLQueryItem(name: "order", value: "desc"),
+            ]
+        case .locked:
+            return [
+                URLQueryItem(name: "visibility", value: "locked"),
                 URLQueryItem(name: "order", value: "desc"),
             ]
         case .trash:

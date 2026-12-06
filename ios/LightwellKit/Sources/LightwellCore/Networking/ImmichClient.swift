@@ -416,6 +416,68 @@ public actor ImmichClient {
         try await request("GET", path: "search/cities")
     }
 
+    public func fetchSearchSuggestions(
+        type: SearchSuggestionType,
+        country: String? = nil,
+        state: String? = nil,
+        make: String? = nil,
+        model: String? = nil
+    ) async throws -> [String] {
+        var items = [URLQueryItem(name: "type", value: type.rawValue)]
+        if let country, !country.isEmpty { items.append(URLQueryItem(name: "country", value: country)) }
+        if let state, !state.isEmpty { items.append(URLQueryItem(name: "state", value: state)) }
+        if let make, !make.isEmpty { items.append(URLQueryItem(name: "make", value: make)) }
+        if let model, !model.isEmpty { items.append(URLQueryItem(name: "model", value: model)) }
+        let raw: [String?] = try await request("GET", path: "search/suggestions", queryItems: items)
+        return raw.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
+    public func fetchAssetOCR(id: String) async throws -> [AssetOCRBox] {
+        try await request("GET", path: "assets/\(id)/ocr")
+    }
+
+    public func fetchLargeAssets(size: Int = 50, minFileSize: Int64? = nil) async throws -> [Asset] {
+        var items = [
+            URLQueryItem(name: "size", value: "\(size)"),
+        ]
+        if let minFileSize {
+            items.append(URLQueryItem(name: "minFileSize", value: "\(minFileSize)"))
+        }
+        return try await request("POST", path: "search/large-assets", queryItems: items)
+    }
+
+    // MARK: - Locked Folder / Elevated Session
+
+    public func fetchAuthStatus() async throws -> AuthStatus {
+        try await request("GET", path: "auth/status")
+    }
+
+    public func unlockSession(pinCode: String? = nil, password: String? = nil) async throws {
+        try await requestVoid(
+            "POST",
+            path: "auth/session/unlock",
+            body: SessionUnlockRequest(pinCode: pinCode, password: password)
+        )
+    }
+
+    public func lockSession() async throws {
+        try await requestVoid("POST", path: "auth/session/lock")
+    }
+
+    // MARK: - Stacks
+
+    public func fetchStack(id: String) async throws -> PhotoStack {
+        try await request("GET", path: "stacks/\(id)")
+    }
+
+    public func createStack(assetIDs: [String]) async throws -> PhotoStack {
+        try await request("POST", path: "stacks", body: CreateStackRequest(assetIds: assetIDs))
+    }
+
+    public func deleteStack(id: String) async throws {
+        try await requestVoid("DELETE", path: "stacks/\(id)")
+    }
+
     public func fetchPeople(page: Int = 1, size: Int = 100) async throws -> PeopleResponse {
         try await request(
             "GET",
