@@ -1,0 +1,14 @@
+Lightwell
+Copyright 2026 Lightwell Contributors
+
+This product is licensed under the Apache License, Version 2.0.
+
+Non-Affiliation Notice:
+Lightwell is an independent, unofficial third-party client compatible with
+self-hosted Immich servers. It is not affiliated with, endorsed by, or sponsored
+by Immich or FUTO. "Immich" is a trademark of its respective owners.
+
+Third-Party Attributions:
+- ThumbHash decoder algorithm adapted from Evan Wallace's ThumbHash reference
+  implementation (https://github.com/evanw/thumbhash), licensed under the MIT
+  License (Copyright (c) 2023 Evan Wallace).

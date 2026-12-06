@@ -1,0 +1,8 @@
+// Shared build settings for Lightwell.
+// Put signing or machine-specific overrides in Local.xcconfig (git-ignored).
+DEVELOPMENT_TEAM =
+MARKETING_VERSION = 1.0.0
+CURRENT_PROJECT_VERSION = 1
+
+#include? "BuildNumber.xcconfig"
+#include? "Local.xcconfig"

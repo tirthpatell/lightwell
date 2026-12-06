@@ -1,0 +1,19 @@
+# Xcode & SwiftPM
+*.xcodeproj
+*.xcworkspace
+!default.xcworkspace
+xcuserdata/
+DerivedData/
+.build/
+.swiftpm/
+Package.resolved
+
+# Local build configuration overrides
+ios/Config/Local.xcconfig
+ios/Config/BuildNumber.xcconfig
+
+# macOS & tooling
+.DS_Store
+*.swp
+*.swo
+*~
