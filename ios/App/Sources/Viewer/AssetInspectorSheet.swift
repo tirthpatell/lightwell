@@ -32,6 +32,9 @@ struct AssetInspectorSheet: View {
                 if let people = asset?.people, !people.isEmpty {
                     peopleSection(people)
                 }
+                if !appState.tags.isEmpty || !(asset?.tags ?? []).isEmpty {
+                    tagsSection
+                }
             }
             .navigationTitle("Info")
             .navigationBarTitleDisplayMode(.inline)
@@ -194,6 +197,54 @@ struct AssetInspectorSheet: View {
         }
     }
 
+    private var tagsSection: some View {
+        let assignedIDs = Set((asset?.tags ?? []).map(\.id))
+        return Section("Tags") {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(appState.tags) { tag in
+                        let isAssigned = assignedIDs.contains(tag.id)
+                        Button {
+                            Task { await toggleTag(tag, assigned: isAssigned) }
+                        } label: {
+                            Label(tag.name, systemImage: isAssigned ? "tag.fill" : "tag")
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(
+                                    isAssigned ? Color.accentColor : Color(.tertiarySystemFill),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(isAssigned ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+        }
+    }
+
+    private func toggleTag(_ tag: Tag, assigned: Bool) async {
+        guard let client = appState.activeClient else { return }
+        Haptics.selection()
+        do {
+            if assigned {
+                _ = try await client.untagAssets(tagID: tag.id, assetIDs: [item.id])
+            } else {
+                _ = try await client.tagAssets(tagID: tag.id, assetIDs: [item.id])
+            }
+            if let refreshed = try? await client.fetchAsset(id: item.id) {
+                onAssetUpdated(refreshed)
+            }
+            Haptics.success()
+        } catch {
+            Haptics.error()
+            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+        }
+    }
+
     private func saveDescription() async {
         guard let client = appState.activeClient else { return }
         isSavingDescription = true
@@ -204,9 +255,11 @@ struct AssetInspectorSheet: View {
                 update: UpdateAssetRequest(description: descriptionText)
             )
             onAssetUpdated(updated)
-            appState.showToast("Caption saved")
+            Haptics.success()
+            appState.showToast("Caption saved", icon: "checkmark.circle.fill")
         } catch {
-            appState.showToast(error.localizedDescription)
+            Haptics.error()
+            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
         }
     }
 }

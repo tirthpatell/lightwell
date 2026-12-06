@@ -6,12 +6,13 @@
 
 ## Highlights
 
-- **Pure Swift 6, Zero Third-Party Dependencies** — Built directly on Apple system frameworks (SwiftUI, UIKit, ImageIO, AVFoundation, MapKit, PhotosUI, CryptoKit, Security, SQLite3).
-- **First-Class iPhone & iPad Support** — Three-tab Liquid Glass navigation on iPhone; adaptive sidebar (`TabSection`s + live albums) on iPad.
-- **High-Performance Timeline** — `UICollectionView` grid driven by Immich `/timeline/buckets` counts with on-demand columnar bucket loading, SQLite cold-start mirroring, pinch-to-zoom column density, ThumbHash placeholders, and a right-edge month/year scrubber with haptic feedback.
-- **Progressive HDR Viewer & Native Video** — Instant thumbnail-to-preview-to-original zoom pipeline, double-tap zoom, swipe-down dismiss, authenticated `AVPlayer` video playback, EXIF & MapKit inspector sheet, sharing, and Save to Apple Photos.
-- **Multi-Server & Dual Endpoint** — Connect multiple self-hosted Immich accounts (email/password or API key) with Keychain-isolated credentials and optional local LAN URL switching.
-- **Collections, Search & Uploads** — Memories, Albums (create/rename/delete/organize), People, interactive Photo Map, Favorites/Videos/Archive/Trash utilities, Smart + Metadata search, and SHA-1 deduplicated photo/video uploads.
+- **Pure Swift 6, Zero Third-Party Dependencies** — Built directly on Apple system frameworks (SwiftUI, UIKit, ImageIO, AVFoundation, MapKit, PhotosUI, PhotoKit, AuthenticationServices, LocalAuthentication, WidgetKit, BackgroundTasks, CryptoKit, Security, SQLite3).
+- **First-Class iPhone & iPad Support** — Three-tab Liquid Glass navigation on iPhone; adaptive sidebar (`TabSection`s + live albums) and hardware keyboard shortcuts on iPad.
+- **High-Performance Timeline** — `UICollectionView` grid driven by Immich `/timeline/buckets` counts with on-demand columnar bucket loading, SQLite cold-start mirroring, pinch-to-zoom column density, ThumbHash placeholders with smooth crossfades, long-press context menus, and a right-edge month/year scrubber with tactile haptics.
+- **Progressive HDR Viewer, Live Photos & Native Video** — Instant thumbnail-to-preview-to-original zoom pipeline, filmstrip scrubber, double-tap zoom, swipe-down dismiss, long-press Live Photo playback, authenticated `AVPlayer` video playback, EXIF + MapKit + Tags inspector sheet, sharing, and Save to Apple Photos.
+- **Automatic Camera Roll Backup** — PhotoKit library scanner with album selection, Wi-Fi-only guard, SHA-1 duplicate pre-check, animated progress ring, and background sync scheduling.
+- **Multi-Server, OAuth SSO & Privacy Lock** — Connect multiple self-hosted Immich accounts via Email/Password, API Key, or OAuth 2.0 + PKCE (`ASWebAuthenticationSession`), optional local LAN URL switching, and Face ID / Touch ID app lock.
+- **Collections, Collaboration & Widgets** — Animated Memories stories, Albums with activity/comments & likes, Shared Links manager, Duplicate Finder, Tags browser, People management, interactive Photo Map, Partner Photos toggle, Smart + Metadata search, and Small/Medium/Large Home Screen Photo Widgets.
 
 ## Requirements
 
@@ -42,8 +43,9 @@
 
 - `ios/LightwellKit` — Local Swift package containing:
   - `LightwellCore`: Foundation-only, strictly `Sendable` Immich API client, models, columnar timeline index, and ThumbHash decoder.
-  - `LightwellApple`: Keychain credential store, multi-account manager, SQLite timeline mirror, ImageIO image pipeline, authenticated AVFoundation playback, and SHA-1 upload service.
+  - `LightwellApple`: Keychain credential store, multi-account manager, SQLite timeline mirror, ImageIO image pipeline, authenticated AVFoundation playback, PhotoKit backup & upload services, biometric lock, widget snapshot store, and haptics engine.
 - `ios/App` — Universal iPhone & iPad SwiftUI + UIKit application.
+- `ios/Widgets` — WidgetKit extension for Featured Photos Home Screen widgets.
 
 ## License
 

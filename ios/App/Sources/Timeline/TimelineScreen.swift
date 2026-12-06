@@ -15,6 +15,7 @@ struct TimelineScreen: View {
 
     @State private var model: TimelineModel
     @State private var showAddToAlbumSheet = false
+    @State private var contextAlbumAssetIDs: [String]?
     @State private var showDeleteConfirm = false
     @State private var showEmptyTrashConfirm = false
 
@@ -110,6 +111,16 @@ struct TimelineScreen: View {
                 model.clearSelection()
             }
         }
+        .sheet(isPresented: Binding(
+            get: { contextAlbumAssetIDs != nil },
+            set: { if !$0 { contextAlbumAssetIDs = nil } }
+        )) {
+            if let ids = contextAlbumAssetIDs {
+                AddToAlbumPickerSheet(assetIDs: ids) {
+                    contextAlbumAssetIDs = nil
+                }
+            }
+        }
         .confirmationDialog(
             filter == .trash ? "Permanently Delete Selected?" : "Move Selected to Trash?",
             isPresented: $showDeleteConfirm,
@@ -202,6 +213,9 @@ struct TimelineScreen: View {
                     onToggleSelection: { assetID in
                         model.toggleSelection(for: assetID)
                     },
+                    onContextAction: { item, action in
+                        handleContextAction(item: item, action: action)
+                    },
                     onRefresh: {
                         await model.load(forceNetwork: true)
                         await appState.refreshActiveAccountMetadata()
@@ -224,12 +238,13 @@ struct TimelineScreen: View {
                     .font(.caption.bold())
                     .foregroundStyle(.white)
 
-                if appState.uploadService.isUploading {
+                if let progress = appState.activeBackupProgress {
                     Circle()
-                        .trim(from: 0, to: max(0.15, appState.uploadService.progress))
+                        .trim(from: 0, to: progress)
                         .stroke(Color.green, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                         .frame(width: 36, height: 36)
+                        .animation(.smooth, value: progress)
                 }
             }
         }
@@ -319,6 +334,58 @@ struct TimelineScreen: View {
         .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
         .padding(.bottom, 18)
     }
+
+    private func handleContextAction(item: TimelineItem, action: TimelineContextAction) {
+        switch action {
+        case .toggleFavorite:
+            let next = !item.isFavorite
+            Haptics.favorite(added: next)
+            Task {
+                do {
+                    try await model.setFavorite(next, for: [item.id])
+                    appState.showToast(next ? "Added to Favorites" : "Removed from Favorites", icon: next ? "heart.fill" : "heart.slash")
+                } catch {
+                    Haptics.error()
+                    appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                }
+            }
+        case .addToAlbum:
+            Haptics.selection()
+            contextAlbumAssetIDs = [item.id]
+        case .toggleArchive:
+            Haptics.lightImpact()
+            let target: AssetVisibility = item.visibility == .archive ? .timeline : .archive
+            Task {
+                do {
+                    try await model.setVisibility(target, for: [item.id])
+                    appState.notifyLibraryChanged()
+                    appState.showToast(target == .archive ? "Archived" : "Unarchived", icon: "archivebox.fill")
+                } catch {
+                    Haptics.error()
+                    appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                }
+            }
+        case .trash:
+            Haptics.warning()
+            Task {
+                do {
+                    try await model.deleteAssets(ids: [item.id], force: filter == .trash)
+                    appState.notifyLibraryChanged()
+                    appState.showToast("Moved to Trash", icon: "trash.fill")
+                } catch {
+                    Haptics.error()
+                    appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                }
+            }
+        }
+    }
+}
+
+enum TimelineContextAction {
+    case toggleFavorite
+    case addToAlbum
+    case toggleArchive
+    case trash
 }
 
 /// Reusable sheet to add one or more assets to an existing or newly created album.

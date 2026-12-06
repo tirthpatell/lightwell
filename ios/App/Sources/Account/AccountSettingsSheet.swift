@@ -9,6 +9,7 @@ struct AccountSettingsSheet: View {
     @State private var cacheBytes: Int64 = 0
     @State private var showClearCacheConfirm = false
     @State private var accountToRemove: ServerAccount?
+    @State private var hapticsEnabled = Haptics.isEnabled
 
     var body: some View {
         NavigationStack {
@@ -19,6 +20,8 @@ struct AccountSettingsSheet: View {
                 }
 
                 uploadSection
+
+                preferencesSection
 
                 accountsSection
 
@@ -142,21 +145,74 @@ struct AccountSettingsSheet: View {
     }
 
     private var uploadSection: some View {
-        Section("Uploads") {
+        Section("Backup & Uploads") {
             Button {
+                Haptics.selection()
+                dismiss()
+                Task {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    appState.isBackupSheetPresented = true
+                }
+            } label: {
+                HStack {
+                    Label("Automatic Photo Backup", systemImage: "icloud.and.arrow.up.fill")
+                    Spacer()
+                    Text(appState.backupService.configuration.isEnabled ? "On" : "Off")
+                        .font(.subheadline)
+                        .foregroundStyle(appState.backupService.configuration.isEnabled ? .green : .secondary)
+                }
+            }
+
+            Button {
+                Haptics.selection()
                 dismiss()
                 Task {
                     try? await Task.sleep(for: .milliseconds(250))
                     appState.isUploadSheetPresented = true
                 }
             } label: {
-                Label("Upload from Photo Library", systemImage: "icloud.and.arrow.up")
+                Label("Manual Upload from Library", systemImage: "photo.badge.plus")
             }
 
             if !appState.uploadService.items.isEmpty {
                 LabeledContent(
                     "Recent Uploads",
                     value: "\(appState.uploadService.completedCount)/\(appState.uploadService.items.count)"
+                )
+            }
+        }
+    }
+
+    private var preferencesSection: some View {
+        Section("Preferences & Privacy") {
+            Toggle(isOn: Binding(
+                get: { appState.showPartnerPhotos },
+                set: { next in
+                    Haptics.selection()
+                    appState.showPartnerPhotos = next
+                }
+            )) {
+                Label("Show Partner Photos", systemImage: "person.2")
+            }
+
+            Toggle(isOn: $hapticsEnabled) {
+                Label("Haptic Feedback", systemImage: "hand.tap")
+            }
+            .onChange(of: hapticsEnabled) { _, next in
+                Haptics.isEnabled = next
+                if next { Haptics.selection() }
+            }
+
+            Toggle(isOn: Binding(
+                get: { appState.biometricLock.isEnabled },
+                set: { next in
+                    Haptics.selection()
+                    appState.biometricLock.isEnabled = next
+                }
+            )) {
+                Label(
+                    "Require \(appState.biometricLock.biometryDisplayName)",
+                    systemImage: appState.biometricLock.biometrySystemImage
                 )
             }
         }

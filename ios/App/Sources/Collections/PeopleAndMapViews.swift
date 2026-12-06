@@ -25,13 +25,7 @@ struct PeopleGridView: View {
                     LazyVGrid(columns: columns, spacing: 20) {
                         ForEach(appState.people) { person in
                             NavigationLink {
-                                TimelineScreen(
-                                    title: person.displayName,
-                                    filter: .person(id: person.id),
-                                    emptyIcon: "person.crop.circle",
-                                    emptyTitle: "No Photos",
-                                    emptyMessage: "Photos of \(person.displayName) will appear here."
-                                )
+                                PersonDetailScreen(person: person)
                             } label: {
                                 VStack(spacing: 8) {
                                     AsyncAssetImage(
@@ -234,30 +228,63 @@ struct MemoryCardView: View {
 struct MemoryStoryView: View {
     @Environment(\.dismiss) private var dismiss
     let memory: Memory
+
     @State private var index = 0
+    @State private var segmentProgress: Double = 0
+    @State private var isPaused = false
+
+    private let slideDuration: TimeInterval = 4.5
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            if !memory.assets.isEmpty {
-                TabView(selection: $index) {
-                    ForEach(Array(memory.assets.enumerated()), id: \.element.id) { idx, asset in
-                        AsyncAssetImage(
-                            resourceID: asset.id,
-                            variant: .preview,
-                            thumbhash: asset.thumbhash,
-                            maxPixelSize: 2000,
-                            contentMode: .fit
-                        )
-                        .ignoresSafeArea()
-                        .tag(idx)
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: .automatic))
+            if memory.assets.indices.contains(index) {
+                let asset = memory.assets[index]
+                AsyncAssetImage(
+                    resourceID: asset.id,
+                    variant: .preview,
+                    thumbhash: asset.thumbhash,
+                    maxPixelSize: 2000,
+                    contentMode: .fit
+                )
+                .id(asset.id)
+                .transition(.opacity)
+                .ignoresSafeArea()
             }
 
-            VStack {
+            // Left / Right tap zones + press-and-hold pause
+            HStack(spacing: 0) {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { stepBackward() }
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { stepForward() }
+            }
+            .onLongPressGesture(minimumDuration: 0.25, pressing: { pressing in
+                isPaused = pressing
+            }, perform: {})
+
+            VStack(spacing: 12) {
+                // Animated segmented story progress bar
+                HStack(spacing: 4) {
+                    ForEach(0..<max(memory.assets.count, 1), id: \.self) { idx in
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.white.opacity(0.3))
+                                Capsule()
+                                    .fill(Color.white)
+                                    .frame(width: geo.size.width * barFill(for: idx))
+                            }
+                        }
+                        .frame(height: 3)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(memory.title)
@@ -266,11 +293,12 @@ struct MemoryStoryView: View {
                         if let sub = memory.subtitle {
                             Text(sub)
                                 .font(.caption)
-                                .foregroundStyle(.white.opacity(0.8))
+                                .foregroundStyle(.white.opacity(0.82))
                         }
                     }
                     Spacer()
                     Button {
+                        Haptics.softImpact()
                         dismiss()
                     } label: {
                         Image(systemName: "xmark")
@@ -280,12 +308,57 @@ struct MemoryStoryView: View {
                             .background(.ultraThinMaterial, in: Circle())
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 12)
+                .padding(.horizontal, 16)
+
                 Spacer()
             }
         }
         .preferredColorScheme(.dark)
+        .task(id: "\(index)-\(isPaused)") {
+            guard !isPaused, !memory.assets.isEmpty else { return }
+            let tickMs: UInt64 = 50
+            let increment = (Double(tickMs) / 1000.0) / slideDuration
+            while !Task.isCancelled && !isPaused {
+                try? await Task.sleep(for: .milliseconds(Int(tickMs)))
+                guard !Task.isCancelled, !isPaused else { break }
+                if segmentProgress + increment >= 1.0 {
+                    stepForward()
+                    break
+                } else {
+                    segmentProgress += increment
+                }
+            }
+        }
+    }
+
+    private func barFill(for idx: Int) -> Double {
+        if idx < index { return 1.0 }
+        if idx > index { return 0.0 }
+        return min(max(segmentProgress, 0), 1)
+    }
+
+    private func stepForward() {
+        Haptics.selection()
+        if index + 1 < memory.assets.count {
+            withAnimation(.easeInOut(duration: 0.22)) {
+                index += 1
+                segmentProgress = 0
+            }
+        } else {
+            dismiss()
+        }
+    }
+
+    private func stepBackward() {
+        Haptics.selection()
+        withAnimation(.easeInOut(duration: 0.22)) {
+            if segmentProgress > 0.25 || index == 0 {
+                segmentProgress = 0
+            } else {
+                index -= 1
+                segmentProgress = 0
+            }
+        }
     }
 }
 

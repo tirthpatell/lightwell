@@ -5,7 +5,8 @@ import SwiftUI
 import UIKit
 
 /// Edge-to-edge full-screen asset viewer with horizontal paging, progressive HDR zoom,
-/// authenticated AVPlayer video playback, swipe-down dismiss, and EXIF/Map inspector sheet.
+/// Live Photo press-and-hold playback, authenticated AVPlayer video playback, filmstrip scrubber,
+/// iPad keyboard shortcuts, swipe-down dismiss, and EXIF/Map inspector sheet.
 struct AssetViewerView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
@@ -23,6 +24,7 @@ struct AssetViewerView: View {
     @State private var shareLinkURL: URL?
     @State private var isPreparingExport = false
     @State private var dismissDragY: CGFloat = 0
+    @State private var favoriteBounce = 0
 
     init(presentation: ViewerPresentation) {
         self.presentation = presentation
@@ -66,7 +68,6 @@ struct AssetViewerView: View {
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 24)
                         .onChanged { value in
-                            // Vertical swipe down to dismiss; swipe up opens inspector
                             guard abs(value.translation.height) > abs(value.translation.width) * 1.4 else { return }
                             if value.translation.height > 0 {
                                 dismissDragY = value.translation.height
@@ -74,9 +75,11 @@ struct AssetViewerView: View {
                         }
                         .onEnded { value in
                             if value.translation.height > 120 {
+                                Haptics.softImpact()
                                 dismiss()
                             } else if value.translation.height < -90 && abs(value.translation.height) > abs(value.translation.width) * 1.4 {
                                 dismissDragY = 0
+                                Haptics.lightImpact()
                                 showInspector = true
                             } else {
                                 withAnimation(.spring(duration: 0.28)) {
@@ -91,6 +94,10 @@ struct AssetViewerView: View {
                 VStack(spacing: 0) {
                     topBar
                     Spacer()
+                    if items.count > 1 {
+                        filmstripBar
+                            .padding(.bottom, 10)
+                    }
                     bottomBar
                 }
                 .transition(.opacity)
@@ -104,6 +111,33 @@ struct AssetViewerView: View {
         }
         .preferredColorScheme(.dark)
         .statusBarHidden(!chromeVisible)
+        .focusable()
+        .onKeyPress(.leftArrow) {
+            if currentIndex > 0 {
+                withAnimation(.snappy) { currentIndex -= 1 }
+                Haptics.selection()
+            }
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            if currentIndex + 1 < items.count {
+                withAnimation(.snappy) { currentIndex += 1 }
+                Haptics.selection()
+            }
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            dismiss()
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "fF")) { _ in
+            Task { await toggleFavoriteCurrent() }
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "iI")) { _ in
+            showInspector.toggle()
+            return .handled
+        }
         .task(id: currentItem?.id) {
             await loadCurrentAssetDetails()
         }
@@ -149,6 +183,7 @@ struct AssetViewerView: View {
     private var topBar: some View {
         HStack(spacing: 12) {
             Button {
+                Haptics.softImpact()
                 dismiss()
             } label: {
                 Image(systemName: "chevron.down")
@@ -175,6 +210,15 @@ struct AssetViewerView: View {
             }
 
             Spacer()
+
+            if currentItem?.isLivePhoto == true {
+                Label("LIVE", systemImage: "livephoto")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+            }
 
             Menu {
                 Button {
@@ -226,9 +270,58 @@ struct AssetViewerView: View {
         )
     }
 
+    private var filmstripBar: some View {
+        GeometryReader { geo in
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 4) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                            let isSelected = idx == currentIndex
+                            Button {
+                                Haptics.selection()
+                                withAnimation(.snappy(duration: 0.24)) {
+                                    currentIndex = idx
+                                }
+                            } label: {
+                                AsyncAssetImage(
+                                    resourceID: item.id,
+                                    variant: .thumbnail,
+                                    thumbhash: item.thumbhash,
+                                    maxPixelSize: 120
+                                )
+                                .frame(width: isSelected ? 40 : 28, height: 42)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(isSelected ? Color.white : Color.clear, lineWidth: 2)
+                                )
+                                .padding(.horizontal, isSelected ? 4 : 0)
+                                .animation(.spring(duration: 0.24, bounce: 0.15), value: isSelected)
+                            }
+                            .buttonStyle(.plain)
+                            .id(idx)
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .frame(minWidth: geo.size.width)
+                }
+                .onChange(of: currentIndex) { _, next in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo(next, anchor: .center)
+                    }
+                }
+                .onAppear {
+                    proxy.scrollTo(currentIndex, anchor: .center)
+                }
+            }
+        }
+        .frame(height: 48)
+    }
+
     private var bottomBar: some View {
         HStack {
             Button {
+                Haptics.softImpact()
                 Task { await shareOriginalFile() }
             } label: {
                 Image(systemName: "square.and.arrow.up")
@@ -246,6 +339,7 @@ struct AssetViewerView: View {
                 Image(systemName: isFav ? "heart.fill" : "heart")
                     .font(.title3)
                     .foregroundStyle(isFav ? .red : .white)
+                    .symbolEffect(.bounce, value: favoriteBounce)
                     .frame(width: 44, height: 44)
             }
             .accessibilityLabel("Favorite")
@@ -253,6 +347,7 @@ struct AssetViewerView: View {
             Spacer()
 
             Button {
+                Haptics.lightImpact()
                 showInspector = true
             } label: {
                 Image(systemName: "info.circle")
@@ -264,6 +359,7 @@ struct AssetViewerView: View {
             Spacer()
 
             Button(role: .destructive) {
+                Haptics.warning()
                 showDeleteConfirm = true
             } label: {
                 Image(systemName: "trash")
@@ -310,6 +406,8 @@ struct AssetViewerView: View {
         else { return }
         let next = !item.isFavorite
         items[currentIndex].isFavorite = next
+        favoriteBounce += 1
+        Haptics.favorite(added: next)
         do {
             _ = try await client.updateAsset(id: item.id, update: UpdateAssetRequest(isFavorite: next))
             if var cached = detailCache[item.id] {
@@ -319,7 +417,8 @@ struct AssetViewerView: View {
             appState.notifyLibraryChanged()
         } catch {
             items[currentIndex].isFavorite = !next
-            appState.showToast(error.localizedDescription)
+            Haptics.error()
+            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
         }
     }
 
@@ -330,10 +429,12 @@ struct AssetViewerView: View {
         do {
             let updated = try await client.updateAsset(id: item.id, update: UpdateAssetRequest(visibility: nextVis))
             detailCache[item.id] = updated
+            Haptics.success()
             appState.notifyLibraryChanged()
-            appState.showToast(nextVis == .archive ? "Archived" : "Unarchived")
+            appState.showToast(nextVis == .archive ? "Archived" : "Unarchived", icon: "archivebox.fill")
         } catch {
-            appState.showToast(error.localizedDescription)
+            Haptics.error()
+            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
         }
     }
 
@@ -341,16 +442,18 @@ struct AssetViewerView: View {
         guard let item = currentItem, let client = appState.activeClient else { return }
         do {
             try await client.deleteAssets(ids: [item.id], force: false)
+            Haptics.warning()
             items.remove(at: currentIndex)
             appState.notifyLibraryChanged()
-            appState.showToast("Moved to Trash")
+            appState.showToast("Moved to Trash", icon: "trash.fill")
             if items.isEmpty {
                 dismiss()
             } else {
                 currentIndex = min(currentIndex, items.count - 1)
             }
         } catch {
-            appState.showToast(error.localizedDescription)
+            Haptics.error()
+            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
         }
     }
 
@@ -367,7 +470,8 @@ struct AssetViewerView: View {
             )
             shareFileURL = fileURL
         } catch {
-            appState.showToast(error.localizedDescription)
+            Haptics.error()
+            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
         }
     }
 
@@ -383,9 +487,11 @@ struct AssetViewerView: View {
                 client: client
             )
             try await MediaPlaybackFactory.saveToPhotoLibrary(fileURL: fileURL, isVideo: item.isVideo)
-            appState.showToast("Saved to Apple Photos")
+            Haptics.success()
+            appState.showToast("Saved to Apple Photos", icon: "checkmark.circle.fill")
         } catch {
-            appState.showToast(error.localizedDescription)
+            Haptics.error()
+            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
         }
     }
 
@@ -395,14 +501,17 @@ struct AssetViewerView: View {
             let link = try await client.createSharedLink(
                 CreateSharedLinkRequest(type: "INDIVIDUAL", assetIds: [item.id])
             )
+            Haptics.success()
             shareLinkURL = client.publicShareURL(for: link)
+            await appState.refreshActiveAccountMetadata()
         } catch {
-            appState.showToast(error.localizedDescription)
+            Haptics.error()
+            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
         }
     }
 }
 
-// MARK: - Single Page (Photo or Video)
+// MARK: - Single Page (Photo, Live Photo, or Video)
 
 private struct ViewerPageView: View {
     @Environment(AppState.self) private var appState
@@ -412,6 +521,8 @@ private struct ViewerPageView: View {
 
     @State private var displayImage: UIImage?
     @State private var hasLoadedOriginal = false
+    @State private var livePlayer: AVPlayer?
+    @State private var isPlayingLivePhoto = false
 
     var body: some View {
         ZStack {
@@ -427,12 +538,29 @@ private struct ViewerPageView: View {
                     }
                 )
                 .ignoresSafeArea()
+
+                if isPlayingLivePhoto, let livePlayer {
+                    LivePhotoPlayerLayerView(player: livePlayer)
+                        .ignoresSafeArea()
+                        .transition(.opacity)
+                }
             }
         }
+        .onLongPressGesture(minimumDuration: 0.35, pressing: { pressing in
+            guard item.livePhotoVideoId != nil else { return }
+            if pressing {
+                Task { await startLivePhotoPlayback() }
+            } else {
+                stopLivePhotoPlayback()
+            }
+        }, perform: {})
         .task(id: item.id) {
             if !item.isVideo {
                 await loadProgressivePhoto()
             }
+        }
+        .onDisappear {
+            stopLivePhotoPlayback()
         }
     }
 
@@ -441,7 +569,6 @@ private struct ViewerPageView: View {
               let client = appState.activeClient
         else { return }
 
-        // 1. Instant ThumbHash or cached grid thumbnail
         let thumbKey = ImagePipeline.RequestKey(accountID: account.id, resourceID: item.id, variant: .thumbnail, maxPixelSize: 400)
         if let cached = appState.imagePipeline.cachedImage(for: thumbKey) {
             displayImage = cached
@@ -449,7 +576,6 @@ private struct ViewerPageView: View {
             displayImage = thumbHashImg
         }
 
-        // 2. High-resolution preview
         let previewKey = ImagePipeline.RequestKey(accountID: account.id, resourceID: item.id, variant: .preview, maxPixelSize: 2400)
         if let preview = try? await appState.imagePipeline.image(for: previewKey, client: client),
            !Task.isCancelled
@@ -469,6 +595,51 @@ private struct ViewerPageView: View {
         {
             displayImage = orig
         }
+    }
+
+    private func startLivePhotoPlayback() async {
+        guard let videoID = item.livePhotoVideoId,
+              let client = appState.activeClient,
+              !isPlayingLivePhoto
+        else { return }
+        Haptics.lightImpact()
+        if let avAsset = try? await MediaPlaybackFactory.makeVideoAsset(assetID: videoID, client: client) {
+            let player = AVPlayer(playerItem: AVPlayerItem(asset: avAsset))
+            livePlayer = player
+            withAnimation(.easeIn(duration: 0.16)) {
+                isPlayingLivePhoto = true
+            }
+            player.play()
+        }
+    }
+
+    private func stopLivePhotoPlayback() {
+        guard isPlayingLivePhoto || livePlayer != nil else { return }
+        livePlayer?.pause()
+        withAnimation(.easeOut(duration: 0.2)) {
+            isPlayingLivePhoto = false
+        }
+        livePlayer = nil
+    }
+}
+
+private struct LivePhotoPlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer
+
+    func makeUIView(context: Context) -> PlayerLayerUIView {
+        let view = PlayerLayerUIView()
+        view.playerLayer.videoGravity = .resizeAspect
+        view.playerLayer.player = player
+        return view
+    }
+
+    func updateUIView(_ uiView: PlayerLayerUIView, context: Context) {
+        uiView.playerLayer.player = player
+    }
+
+    final class PlayerLayerUIView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
     }
 }
 
@@ -555,6 +726,7 @@ private struct ZoomablePhotoView: UIViewRepresentable {
 
         @objc func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
             guard let scrollView, let imageView else { return }
+            Haptics.softImpact()
             if scrollView.zoomScale > 1.05 {
                 scrollView.setZoomScale(1.0, animated: true)
             } else {

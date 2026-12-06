@@ -18,6 +18,7 @@ struct TimelineCollectionView: UIViewControllerRepresentable {
     let selectedIDs: Set<String>
     let onSelectItem: (Int, Int) -> Void
     let onToggleSelection: (String) -> Void
+    let onContextAction: (TimelineItem, TimelineContextAction) -> Void
     let onRefresh: () async -> Void
 
     func makeUIViewController(context: Context) -> TimelineCollectionViewController {
@@ -28,6 +29,7 @@ struct TimelineCollectionView: UIViewControllerRepresentable {
             imagePipeline: imagePipeline,
             onSelectItem: onSelectItem,
             onToggleSelection: onToggleSelection,
+            onContextAction: onContextAction,
             onRefresh: onRefresh
         )
     }
@@ -56,6 +58,7 @@ final class TimelineCollectionViewController: UIViewController,
     private let imagePipeline: ImagePipeline
     private let onSelectItem: (Int, Int) -> Void
     private let onToggleSelection: (String) -> Void
+    private let onContextAction: (TimelineItem, TimelineContextAction) -> Void
     private let onRefresh: () async -> Void
 
     private var lastRevision: Int = -1
@@ -132,6 +135,7 @@ final class TimelineCollectionViewController: UIViewController,
         imagePipeline: ImagePipeline,
         onSelectItem: @escaping (Int, Int) -> Void,
         onToggleSelection: @escaping (String) -> Void,
+        onContextAction: @escaping (TimelineItem, TimelineContextAction) -> Void,
         onRefresh: @escaping () async -> Void
     ) {
         self.model = model
@@ -140,6 +144,7 @@ final class TimelineCollectionViewController: UIViewController,
         self.imagePipeline = imagePipeline
         self.onSelectItem = onSelectItem
         self.onToggleSelection = onToggleSelection
+        self.onContextAction = onContextAction
         self.onRefresh = onRefresh
         super.init(nibName: nil, bundle: nil)
     }
@@ -257,11 +262,11 @@ final class TimelineCollectionViewController: UIViewController,
         let steps = columnSteps
         if recognizer.scale < 0.85, columnStepIndex < steps.count - 1 {
             columnStepIndex += 1
-            haptic.impactOccurred()
+            Haptics.lightImpact()
             collectionView.setCollectionViewLayout(makeLayout(), animated: true)
         } else if recognizer.scale > 1.15, columnStepIndex > 0 {
             columnStepIndex -= 1
-            haptic.impactOccurred()
+            Haptics.lightImpact()
             collectionView.setCollectionViewLayout(makeLayout(), animated: true)
         }
     }
@@ -286,7 +291,7 @@ final class TimelineCollectionViewController: UIViewController,
                 let targetYear = buckets[targetSection].year
                 if targetYear != lastScrubYear {
                     lastScrubYear = targetYear
-                    haptic.impactOccurred()
+                    Haptics.selection()
                 }
                 let idxPath = IndexPath(item: 0, section: targetSection)
                 if collectionView.numberOfSections > targetSection,
@@ -409,10 +414,44 @@ final class TimelineCollectionViewController: UIViewController,
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         if isSelecting {
             if let item = model.item(at: indexPath.section, item: indexPath.item) {
+                Haptics.selection()
                 onToggleSelection(item.id)
             }
         } else {
             onSelectItem(indexPath.section, indexPath.item)
+        }
+    }
+
+    func collectionView(
+        _ collectionView: UICollectionView,
+        contextMenuConfigurationForItemAt indexPath: IndexPath,
+        point: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard !isSelecting, let item = model.item(at: indexPath.section, item: indexPath.item) else {
+            return nil
+        }
+        return UIContextMenuConfiguration(identifier: indexPath as any NSCopying, previewProvider: nil) { [weak self] _ in
+            let favTitle = item.isFavorite ? "Remove from Favorites" : "Favorite"
+            let favIcon = item.isFavorite ? "heart.slash" : "heart"
+            let favAction = UIAction(title: favTitle, image: UIImage(systemName: favIcon)) { _ in
+                self?.onContextAction(item, .toggleFavorite)
+            }
+            let albumAction = UIAction(title: "Add to Album", image: UIImage(systemName: "rectangle.stack.badge.plus")) { _ in
+                self?.onContextAction(item, .addToAlbum)
+            }
+            let archiveTitle = item.visibility == .archive ? "Unarchive" : "Archive"
+            let archiveIcon = item.visibility == .archive ? "tray.and.arrow.up" : "archivebox"
+            let archiveAction = UIAction(title: archiveTitle, image: UIImage(systemName: archiveIcon)) { _ in
+                self?.onContextAction(item, .toggleArchive)
+            }
+            let trashAction = UIAction(
+                title: "Move to Trash",
+                image: UIImage(systemName: "trash"),
+                attributes: .destructive
+            ) { _ in
+                self?.onContextAction(item, .trash)
+            }
+            return UIMenu(children: [favAction, albumAction, archiveAction, trashAction])
         }
     }
 
@@ -714,8 +753,14 @@ private final class TimelinePhotoCell: UICollectionViewCell {
         loadTask = Task { @MainActor [weak self] in
             do {
                 let image = try await imagePipeline.image(for: key, client: client)
-                guard !Task.isCancelled, self?.currentAssetID == item.id else { return }
-                self?.imageView.image = image
+                guard !Task.isCancelled, let self, self.currentAssetID == item.id else { return }
+                UIView.transition(
+                    with: self.imageView,
+                    duration: 0.18,
+                    options: [.transitionCrossDissolve, .allowUserInteraction]
+                ) {
+                    self.imageView.image = image
+                }
             } catch {
                 // Keep ThumbHash visible on cancellation or transient failure
             }

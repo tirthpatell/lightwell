@@ -17,9 +17,14 @@ struct SignInView: View {
     @State private var apiKey = ""
 
     @State private var detectedVersion: ServerVersion?
+    @State private var detectedFeatures: ServerFeatures?
+    @State private var detectedConfig: ServerConfig?
     @State private var isCheckingServer = false
     @State private var isSubmitting = false
+    @State private var isRunningOAuth = false
     @State private var errorMessage: String?
+
+    @State private var oauthController = OAuthSessionController()
 
     var body: some View {
         NavigationStack {
@@ -30,6 +35,20 @@ struct SignInView: View {
 
                     VStack(spacing: 20) {
                         serverSection
+
+                        if let msg = detectedConfig?.loginPageMessage, !msg.isEmpty {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: "info.circle.fill")
+                                    .foregroundStyle(Color.accentColor)
+                                Text(msg)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(14)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+
                         credentialsSection
 
                         if let errorMessage {
@@ -43,6 +62,7 @@ struct SignInView: View {
                             }
                             .padding(14)
                             .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .transition(.move(edge: .top).combined(with: .opacity))
                         }
 
                         Button {
@@ -61,7 +81,12 @@ struct SignInView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
-                        .disabled(!canSubmit || isSubmitting)
+                        .disabled(!canSubmit || isSubmitting || isRunningOAuth)
+
+                        if detectedFeatures?.oauth == true {
+                            oauthSignInButton
+                                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                        }
                     }
                     .frame(maxWidth: 460)
 
@@ -112,6 +137,7 @@ struct SignInView: View {
                     Label("Immich \(version.formatted)", systemImage: "checkmark.circle.fill")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.green)
+                        .transition(.opacity.combined(with: .scale(scale: 0.92)))
                 } else if isCheckingServer {
                     ProgressView()
                         .controlSize(.small)
@@ -132,6 +158,8 @@ struct SignInView: View {
                         .submitLabel(.next)
                         .onChange(of: serverURLInput) { _, _ in
                             detectedVersion = nil
+                            detectedFeatures = nil
+                            detectedConfig = nil
                         }
 
                     if !serverURLInput.isEmpty {
@@ -163,6 +191,7 @@ struct SignInView: View {
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
             Button {
+                Haptics.selection()
                 withAnimation(.snappy) { showAdvancedServer.toggle() }
             } label: {
                 Label(
@@ -182,6 +211,9 @@ struct SignInView: View {
                 Text("API Key").tag(AuthMethod.apiKey)
             }
             .pickerStyle(.segmented)
+            .onChange(of: authMode) { _, _ in
+                Haptics.selection()
+            }
 
             VStack(spacing: 0) {
                 if authMode == .sessionToken {
@@ -234,6 +266,27 @@ struct SignInView: View {
         }
     }
 
+    private var oauthSignInButton: some View {
+        Button {
+            Task { await submitOAuth() }
+        } label: {
+            HStack(spacing: 10) {
+                if isRunningOAuth {
+                    ProgressView()
+                } else {
+                    Image(systemName: "person.badge.key.fill")
+                }
+                Text(detectedConfig?.oauthButtonText.isEmpty == false ? detectedConfig!.oauthButtonText : "Sign in with OAuth")
+                    .fontWeight(.semibold)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.large)
+        .disabled(isSubmitting || isRunningOAuth)
+    }
+
     private var footerAttribution: some View {
         Text("Lightwell connects directly to your self-hosted Immich instance. No data is sent to third-party servers.")
             .font(.caption)
@@ -259,10 +312,27 @@ struct SignInView: View {
         do {
             let url = try ServerURLNormalizer.normalize(serverURLInput)
             let client = ImmichClient(baseURL: url)
-            detectedVersion = try await client.fetchServerVersion()
+            async let verTask = client.fetchServerVersion()
+            async let featTask = try? client.fetchServerFeatures()
+            async let cfgTask = try? client.fetchServerConfig()
+
+            let version = try await verTask
+            let features = await featTask
+            let config = await cfgTask
+            withAnimation(.snappy) {
+                detectedVersion = version
+                detectedFeatures = features
+                detectedConfig = config
+            }
+            Haptics.success()
         } catch {
             detectedVersion = nil
-            errorMessage = error.localizedDescription
+            detectedFeatures = nil
+            detectedConfig = nil
+            withAnimation(.snappy) {
+                errorMessage = error.localizedDescription
+            }
+            Haptics.error()
         }
     }
 
@@ -323,13 +393,53 @@ struct SignInView: View {
             }
 
             try appState.accountStore.addAccount(account, secret: secret, makeActive: true)
+            Haptics.success()
             appState.timelineReloadToken = UUID()
             await appState.refreshActiveAccountMetadata()
             if isModal {
                 dismiss()
             }
         } catch {
-            errorMessage = error.localizedDescription
+            withAnimation(.snappy) {
+                errorMessage = error.localizedDescription
+            }
+            Haptics.error()
+        }
+    }
+
+    private func submitOAuth() async {
+        errorMessage = nil
+        isRunningOAuth = true
+        defer { isRunningOAuth = false }
+        do {
+            let url = try ServerURLNormalizer.normalize(serverURLInput)
+            let localURL: URL? = localServerURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? nil
+                : try ServerURLNormalizer.normalize(localServerURLInput)
+            let response = try await oauthController.signIn(baseURL: url)
+            let account = ServerAccount(
+                serverURL: url,
+                localServerURL: localURL,
+                preferLocalURL: false,
+                userID: response.userId,
+                email: response.userEmail,
+                displayName: response.name,
+                isAdmin: response.isAdmin,
+                authMethod: .sessionToken,
+                serverVersion: detectedVersion?.formatted
+            )
+            try appState.accountStore.addAccount(account, secret: response.accessToken, makeActive: true)
+            Haptics.success()
+            appState.timelineReloadToken = UUID()
+            await appState.refreshActiveAccountMetadata()
+            if isModal {
+                dismiss()
+            }
+        } catch {
+            withAnimation(.snappy) {
+                errorMessage = error.localizedDescription
+            }
+            Haptics.error()
         }
     }
 }

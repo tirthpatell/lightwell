@@ -137,13 +137,7 @@ struct CollectionsView: View {
                 HStack(spacing: 14) {
                     ForEach(appState.people.prefix(12)) { person in
                         NavigationLink {
-                            TimelineScreen(
-                                title: person.displayName,
-                                filter: .person(id: person.id),
-                                emptyIcon: "person.crop.circle",
-                                emptyTitle: "No Photos",
-                                emptyMessage: "Photos of \(person.displayName) will appear here."
-                            )
+                            PersonDetailScreen(person: person)
                         } label: {
                             VStack(spacing: 6) {
                                 AsyncAssetImage(
@@ -220,7 +214,7 @@ struct CollectionsView: View {
                     title: "Favorites",
                     icon: "heart.fill",
                     iconColor: .pink,
-                    badge: nil
+                    badge: appState.favoritesCount > 0 ? "\(appState.favoritesCount)" : nil
                 ) {
                     TimelineScreen(
                         title: "Favorites",
@@ -245,10 +239,43 @@ struct CollectionsView: View {
                 Divider().padding(.leading, 54)
 
                 utilityRow(
+                    title: "Tags",
+                    icon: "tag.fill",
+                    iconColor: .blue,
+                    badge: appState.tags.isEmpty ? nil : "\(appState.tags.count)"
+                ) {
+                    TagsView()
+                }
+
+                Divider().padding(.leading, 54)
+
+                utilityRow(
+                    title: "Shared Links",
+                    icon: "link",
+                    iconColor: .mint,
+                    badge: appState.sharedLinks.isEmpty ? nil : "\(appState.sharedLinks.count)"
+                ) {
+                    SharedLinksView()
+                }
+
+                Divider().padding(.leading, 54)
+
+                utilityRow(
+                    title: "Duplicates",
+                    icon: "sparkles.rectangle.stack",
+                    iconColor: .orange,
+                    badge: appState.duplicates.isEmpty ? nil : "\(appState.duplicates.count)"
+                ) {
+                    DuplicatesView()
+                }
+
+                Divider().padding(.leading, 54)
+
+                utilityRow(
                     title: "Archive",
                     icon: "archivebox.fill",
                     iconColor: .teal,
-                    badge: nil
+                    badge: appState.archiveCount > 0 ? "\(appState.archiveCount)" : nil
                 ) {
                     TimelineScreen(
                         title: "Archive",
@@ -265,7 +292,7 @@ struct CollectionsView: View {
                     title: "Trash",
                     icon: "trash.fill",
                     iconColor: .red,
-                    badge: nil
+                    badge: appState.trashCount > 0 ? "\(appState.trashCount)" : nil
                 ) {
                     TimelineScreen(
                         title: "Trash",

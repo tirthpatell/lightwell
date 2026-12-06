@@ -1,3 +1,4 @@
+import LightwellApple
 import LightwellCore
 import SwiftUI
 
@@ -16,6 +17,9 @@ enum SidebarTab: Hashable {
     case map
     case favorites
     case videos
+    case tags
+    case sharedLinks
+    case duplicates
     case archive
     case trash
     case album(String)
@@ -27,6 +31,7 @@ enum SidebarTab: Hashable {
 struct RootNavigationView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var compactSelection: CompactTab = .photos
     @State private var sidebarSelection: SidebarTab? = .photos
@@ -43,21 +48,44 @@ struct RootNavigationView: View {
                 iPhoneShell
             }
 
-            if let toast = appState.toastMessage {
-                Text(toast)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-                    .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
-                    .padding(.bottom, 76)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            if let toast = appState.toast {
+                HStack(spacing: 8) {
+                    if let icon = toast.systemImage {
+                        Image(systemName: icon)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Text(toast.message)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+                .padding(.bottom, 76)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if appState.activeAccount != nil && appState.biometricLock.isLocked {
+                BiometricLockOverlay()
+                    .transition(.opacity)
+                    .zIndex(100)
             }
         }
         .task(id: appState.activeAccount?.id) {
             await appState.refreshActiveAccountMetadata()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                appState.biometricLock.lockIfEnabled()
+            } else if phase == .active, appState.biometricLock.isLocked {
+                Task { await appState.biometricLock.unlock() }
+            }
+        }
+        .onOpenURL { url in
+            appState.handleDeepLink(url)
         }
         .fullScreenCover(item: $state.activeViewer) { presentation in
             AssetViewerView(presentation: presentation)
@@ -71,6 +99,9 @@ struct RootNavigationView: View {
         .sheet(isPresented: $state.isUploadSheetPresented) {
             UploadSheet()
         }
+        .sheet(isPresented: $state.isBackupSheetPresented) {
+            BackupSettingsView(isModal: true)
+        }
     }
 
     // MARK: - iPhone 3-Tab Shell
@@ -81,9 +112,10 @@ struct RootNavigationView: View {
                 NavigationStack {
                     TimelineScreen(
                         title: "Photos",
-                        filter: .timeline,
+                        filter: appState.mainTimelineFilter,
                         showsAccountButton: true
                     )
+                    .id(appState.mainTimelineFilter)
                 }
             }
 
@@ -110,9 +142,10 @@ struct RootNavigationView: View {
                 NavigationStack {
                     TimelineScreen(
                         title: "Photos",
-                        filter: .timeline,
+                        filter: appState.mainTimelineFilter,
                         showsAccountButton: true
                     )
+                    .id(appState.mainTimelineFilter)
                 }
             }
 
@@ -152,6 +185,15 @@ struct RootNavigationView: View {
                 Tab("Videos", systemImage: "video", value: SidebarTab.videos) {
                     NavigationStack { VideosScreen() }
                 }
+                Tab("Tags", systemImage: "tag", value: SidebarTab.tags) {
+                    NavigationStack { TagsView() }
+                }
+                Tab("Shared Links", systemImage: "link", value: SidebarTab.sharedLinks) {
+                    NavigationStack { SharedLinksView() }
+                }
+                Tab("Duplicates", systemImage: "sparkles.rectangle.stack", value: SidebarTab.duplicates) {
+                    NavigationStack { DuplicatesView() }
+                }
                 Tab("Archive", systemImage: "archivebox", value: SidebarTab.archive) {
                     NavigationStack {
                         TimelineScreen(
@@ -189,5 +231,45 @@ struct RootNavigationView: View {
             }
         }
         .tabViewStyle(.sidebarAdaptable)
+    }
+}
+
+private struct BiometricLockOverlay: View {
+    @Environment(AppState.self) private var appState
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .ignoresSafeArea()
+
+            VStack(spacing: 20) {
+                LightwellEmblem(size: 72)
+                    .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+
+                VStack(spacing: 6) {
+                    Text("Lightwell Locked")
+                        .font(.title2.bold())
+                    Text("Authenticate to view your photo library.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+
+                Button {
+                    Task { await appState.biometricLock.unlock() }
+                } label: {
+                    Label(
+                        "Unlock with \(appState.biometricLock.biometryDisplayName)",
+                        systemImage: appState.biometricLock.biometrySystemImage
+                    )
+                    .fontWeight(.semibold)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+            }
+            .padding(32)
+        }
     }
 }

@@ -180,7 +180,12 @@ struct AlbumCardView: View {
 }
 
 struct AlbumDetailScreen: View {
+    @Environment(AppState.self) private var appState
+
     let album: Album
+
+    @State private var showActivitySheet = false
+    @State private var isCreatingLink = false
 
     var body: some View {
         TimelineScreen(
@@ -190,6 +195,57 @@ struct AlbumDetailScreen: View {
             emptyTitle: "Empty Album",
             emptyMessage: "Select photos in your timeline to add them to this album."
         )
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Haptics.selection()
+                    showActivitySheet = true
+                } label: {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                }
+                .accessibilityLabel("Album Activity")
+
+                Button {
+                    Task { await shareAlbumLink() }
+                } label: {
+                    if isCreatingLink {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "link")
+                    }
+                }
+                .disabled(isCreatingLink)
+                .accessibilityLabel("Copy Share Link")
+            }
+        }
+        .sheet(isPresented: $showActivitySheet) {
+            AlbumActivitySheet(album: album)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+    }
+
+    private func shareAlbumLink() async {
+        guard let client = appState.activeClient else { return }
+        isCreatingLink = true
+        defer { isCreatingLink = false }
+        do {
+            let link = try await client.createSharedLink(
+                CreateSharedLinkRequest(
+                    type: "ALBUM",
+                    albumId: album.id,
+                    description: album.albumName
+                )
+            )
+            let url = client.publicShareURL(for: link)
+            UIPasteboard.general.string = url.absoluteString
+            Haptics.success()
+            await appState.refreshActiveAccountMetadata()
+            appState.showToast("Album share link copied", icon: "link")
+        } catch {
+            Haptics.error()
+            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+        }
     }
 }
 
