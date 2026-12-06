@@ -1,0 +1,254 @@
+import Foundation
+
+/// Authentication mechanism for a self-hosted Immich server.
+public enum AuthMethod: String, Codable, Sendable, Hashable {
+    case sessionToken
+    case apiKey
+}
+
+/// Persisted metadata for a connected Immich server account.
+/// Credentials (access token or API key) are stored separately in Keychain,
+/// namespaced by `id`.
+public struct ServerAccount: Codable, Sendable, Identifiable, Hashable {
+    public let id: UUID
+    public var serverURL: URL
+    public var localServerURL: URL?
+    public var preferLocalURL: Bool
+    public var userID: String
+    public var email: String
+    public var displayName: String
+    public var isAdmin: Bool
+    public var authMethod: AuthMethod
+    public var serverVersion: String?
+    public var addedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        serverURL: URL,
+        localServerURL: URL? = nil,
+        preferLocalURL: Bool = false,
+        userID: String,
+        email: String,
+        displayName: String,
+        isAdmin: Bool = false,
+        authMethod: AuthMethod = .sessionToken,
+        serverVersion: String? = nil,
+        addedAt: Date = Date()
+    ) {
+        self.id = id
+        self.serverURL = serverURL
+        self.localServerURL = localServerURL
+        self.preferLocalURL = preferLocalURL
+        self.userID = userID
+        self.email = email
+        self.displayName = displayName
+        self.isAdmin = isAdmin
+        self.authMethod = authMethod
+        self.serverVersion = serverVersion
+        self.addedAt = addedAt
+    }
+
+    /// Active endpoint URL respecting the user's local-network preference.
+    public var activeServerURL: URL {
+        if preferLocalURL, let localServerURL {
+            return localServerURL
+        }
+        return serverURL
+    }
+
+    public var hostDisplayName: String {
+        activeServerURL.host() ?? activeServerURL.absoluteString
+    }
+
+    public var initials: String {
+        let parts = displayName
+            .split(whereSeparator: { $0.isWhitespace })
+            .prefix(2)
+            .compactMap { $0.first }
+        if !parts.isEmpty {
+            return String(parts).uppercased()
+        }
+        return String(email.prefix(2)).uppercased()
+    }
+}
+
+/// Normalizes user-entered Immich server URLs consistently.
+public enum ServerURLNormalizer {
+    public static func normalize(_ raw: String) throws -> URL {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ImmichError.invalidServerURL(raw)
+        }
+
+        var candidate = trimmed
+        if !candidate.contains("://") {
+            let isLikelyLocal =
+                candidate.hasPrefix("localhost")
+                || candidate.hasPrefix("127.")
+                || candidate.hasPrefix("10.")
+                || candidate.hasPrefix("192.168.")
+                || candidate.hasPrefix("172.")
+                || candidate.contains(".local")
+            candidate = (isLikelyLocal ? "http://" : "https://") + candidate
+        }
+
+        // Trim trailing slashes and accidental `/api` suffix
+        while candidate.hasSuffix("/") {
+            candidate.removeLast()
+        }
+        if candidate.lowercased().hasSuffix("/api") {
+            candidate.removeLast(4)
+            while candidate.hasSuffix("/") {
+                candidate.removeLast()
+            }
+        }
+
+        guard let components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = components.host,
+              !host.isEmpty,
+              let url = components.url
+        else {
+            throw ImmichError.invalidServerURL(raw)
+        }
+        return url
+    }
+}
+
+public struct ServerVersion: Codable, Sendable, Equatable {
+    public let major: Int
+    public let minor: Int
+    public let patch: Int
+    public let prerelease: String?
+
+    public init(major: Int, minor: Int, patch: Int, prerelease: String? = nil) {
+        self.major = major
+        self.minor = minor
+        self.patch = patch
+        self.prerelease = prerelease
+    }
+
+    public var formatted: String {
+        if let prerelease, !prerelease.isEmpty {
+            return "v\(major).\(minor).\(patch)-\(prerelease)"
+        }
+        return "v\(major).\(minor).\(patch)"
+    }
+}
+
+public struct ServerAbout: Codable, Sendable, Equatable {
+    public let version: String
+    public let versionUrl: String?
+    public let licensed: Bool?
+    public let nodejs: String?
+    public let exiftool: String?
+    public let ffmpeg: String?
+    public let libvips: String?
+    public let imagemagick: String?
+}
+
+public struct ServerFeatures: Codable, Sendable, Equatable {
+    public let smartSearch: Bool
+    public let facialRecognition: Bool
+    public let duplicateDetection: Bool
+    public let map: Bool
+    public let reverseGeocoding: Bool
+    public let search: Bool
+    public let trash: Bool
+    public let oauth: Bool
+    public let ocr: Bool
+    public let passwordLogin: Bool
+
+    public init(
+        smartSearch: Bool = false,
+        facialRecognition: Bool = false,
+        duplicateDetection: Bool = false,
+        map: Bool = false,
+        reverseGeocoding: Bool = false,
+        search: Bool = true,
+        trash: Bool = true,
+        oauth: Bool = false,
+        ocr: Bool = false,
+        passwordLogin: Bool = true
+    ) {
+        self.smartSearch = smartSearch
+        self.facialRecognition = facialRecognition
+        self.duplicateDetection = duplicateDetection
+        self.map = map
+        self.reverseGeocoding = reverseGeocoding
+        self.search = search
+        self.trash = trash
+        self.oauth = oauth
+        self.ocr = ocr
+        self.passwordLogin = passwordLogin
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        smartSearch = try c.decodeIfPresent(Bool.self, forKey: .smartSearch) ?? false
+        facialRecognition = try c.decodeIfPresent(Bool.self, forKey: .facialRecognition) ?? false
+        duplicateDetection = try c.decodeIfPresent(Bool.self, forKey: .duplicateDetection) ?? false
+        map = try c.decodeIfPresent(Bool.self, forKey: .map) ?? false
+        reverseGeocoding = try c.decodeIfPresent(Bool.self, forKey: .reverseGeocoding) ?? false
+        search = try c.decodeIfPresent(Bool.self, forKey: .search) ?? true
+        trash = try c.decodeIfPresent(Bool.self, forKey: .trash) ?? true
+        oauth = try c.decodeIfPresent(Bool.self, forKey: .oauth) ?? false
+        ocr = try c.decodeIfPresent(Bool.self, forKey: .ocr) ?? false
+        passwordLogin = try c.decodeIfPresent(Bool.self, forKey: .passwordLogin) ?? true
+    }
+}
+
+public struct ServerStorage: Codable, Sendable, Equatable {
+    public let diskSize: String
+    public let diskUse: String
+    public let diskAvailable: String
+    public let diskSizeRaw: Int64
+    public let diskUseRaw: Int64
+    public let diskAvailableRaw: Int64
+    public let diskUsagePercentage: Double
+}
+
+public struct LoginRequest: Codable, Sendable {
+    public let email: String
+    public let password: String
+
+    public init(email: String, password: String) {
+        self.email = email
+        self.password = password
+    }
+}
+
+public struct LoginResponse: Codable, Sendable, Equatable {
+    public let accessToken: String
+    public let userId: String
+    public let userEmail: String
+    public let name: String
+    public let isAdmin: Bool
+    public let profileImagePath: String?
+    public let shouldChangePassword: Bool?
+    public let isOnboarded: Bool?
+}
+
+public struct UserProfile: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let email: String
+    public let name: String
+    public let profileImagePath: String?
+    public let avatarColor: String?
+    public let isAdmin: Bool?
+    public let quotaSizeInBytes: Int64?
+    public let quotaUsageInBytes: Int64?
+}
+
+public struct AssetStatistics: Codable, Sendable, Equatable {
+    public let images: Int
+    public let videos: Int
+    public let total: Int
+
+    public init(images: Int = 0, videos: Int = 0, total: Int = 0) {
+        self.images = images
+        self.videos = videos
+        self.total = total
+    }
+}

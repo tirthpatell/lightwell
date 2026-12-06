@@ -1,0 +1,498 @@
+import Foundation
+
+public enum ImmichError: Error, LocalizedError, Sendable, Equatable {
+    case invalidServerURL(String)
+    case invalidResponse
+    case unauthorized
+    case forbidden
+    case notFound
+    case serverError(statusCode: Int, message: String?)
+    case decodingFailed(String)
+    case networkError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidServerURL(let raw):
+            return "Invalid server address: \(raw)"
+        case .invalidResponse:
+            return "Unexpected response from server."
+        case .unauthorized:
+            return "Session expired or credentials are invalid. Please sign in again."
+        case .forbidden:
+            return "You do not have permission to perform this action."
+        case .notFound:
+            return "The requested item could not be found."
+        case .serverError(let code, let message):
+            if let message, !message.isEmpty {
+                return "Server error (\(code)): \(message)"
+            }
+            return "Server returned status code \(code)."
+        case .decodingFailed(let detail):
+            return "Could not read server data: \(detail)"
+        case .networkError(let detail):
+            return "Network error: \(detail)"
+        }
+    }
+}
+
+/// Credential bundle passed to `ImmichClient`.
+public struct ImmichCredentials: Sendable, Equatable {
+    public let method: AuthMethod
+    public let secret: String
+
+    public init(method: AuthMethod, secret: String) {
+        self.method = method
+        self.secret = secret
+    }
+
+    public func apply(to request: inout URLRequest) {
+        switch method {
+        case .sessionToken:
+            request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
+        case .apiKey:
+            request.setValue(secret, forHTTPHeaderField: "x-api-key")
+        }
+    }
+}
+
+/// Abstract HTTP transport so `ImmichClient` is unit-testable without live network calls.
+public protocol HTTPTransport: Sendable {
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse)
+}
+
+public struct URLSessionTransport: HTTPTransport {
+    private let session: URLSession
+
+    public init(session: URLSession = .shared) {
+        self.session = session
+    }
+
+    public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw ImmichError.invalidResponse
+            }
+            return (data, http)
+        } catch let err as ImmichError {
+            throw err
+        } catch {
+            throw ImmichError.networkError(error.localizedDescription)
+        }
+    }
+}
+
+private struct ServerErrorEnvelope: Decodable {
+    let message: String?
+    let error: String?
+}
+
+/// Strict Swift 6 actor encapsulating the Immich REST API.
+public actor ImmichClient {
+    public let baseURL: URL
+    public let credentials: ImmichCredentials?
+    private let transport: any HTTPTransport
+    private let decoder: JSONDecoder
+    private let encoder: JSONEncoder
+
+    public init(
+        baseURL: URL,
+        credentials: ImmichCredentials? = nil,
+        transport: any HTTPTransport = URLSessionTransport()
+    ) {
+        self.baseURL = baseURL
+        self.credentials = credentials
+        self.transport = transport
+        self.decoder = JSONDecoder()
+        self.encoder = JSONEncoder()
+    }
+
+    // MARK: - URL Construction
+
+    nonisolated public func apiURL(path: String, queryItems: [URLQueryItem] = []) -> URL {
+        let cleanPath = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        let base = baseURL.appending(path: "api").appending(path: cleanPath)
+        guard !queryItems.isEmpty,
+              var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
+        else {
+            return base
+        }
+        components.queryItems = queryItems
+        return components.url ?? base
+    }
+
+    nonisolated public func thumbnailURL(assetID: String, size: AssetMediaSize = .thumbnail) -> URL {
+        apiURL(
+            path: "assets/\(assetID)/thumbnail",
+            queryItems: [URLQueryItem(name: "size", value: size.rawValue)]
+        )
+    }
+
+    nonisolated public func originalURL(assetID: String) -> URL {
+        apiURL(path: "assets/\(assetID)/original")
+    }
+
+    nonisolated public func videoPlaybackURL(assetID: String) -> URL {
+        apiURL(path: "assets/\(assetID)/video/playback")
+    }
+
+    nonisolated public func personThumbnailURL(personID: String) -> URL {
+        apiURL(path: "people/\(personID)/thumbnail")
+    }
+
+    nonisolated public func userProfileImageURL(userID: String) -> URL {
+        apiURL(path: "users/\(userID)/profile-image")
+    }
+
+    nonisolated public func authorizedRequest(for url: URL, method: String = "GET") -> URLRequest {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        credentials?.apply(to: &req)
+        return req
+    }
+
+    /// Creates an `HTTPCookie` matching Immich's session cookie (`immich_access_token`),
+    /// suitable for authenticating `AVURLAsset` via `AVURLAssetHTTPCookiesKey`.
+    nonisolated public func videoSessionCookies() -> [HTTPCookie] {
+        guard let credentials, credentials.method == .sessionToken,
+              let host = baseURL.host()
+        else {
+            return []
+        }
+        var props: [HTTPCookiePropertyKey: Any] = [
+            .domain: host,
+            .path: "/",
+            .name: "immich_access_token",
+            .value: credentials.secret,
+            .version: "0",
+        ]
+        if baseURL.scheme?.lowercased() == "https" {
+            props[.secure] = "TRUE"
+        }
+        if let cookie = HTTPCookie(properties: props) {
+            return [cookie]
+        }
+        return []
+    }
+
+    // MARK: - Server & Authentication
+
+    public func fetchServerVersion() async throws -> ServerVersion {
+        try await request("GET", path: "server/version", authenticated: false)
+    }
+
+    public func fetchServerAbout() async throws -> ServerAbout {
+        try await request("GET", path: "server/about")
+    }
+
+    public func fetchServerFeatures() async throws -> ServerFeatures {
+        try await request("GET", path: "server/features")
+    }
+
+    public func fetchServerStorage() async throws -> ServerStorage {
+        try await request("GET", path: "server/storage")
+    }
+
+    public func login(email: String, password: String) async throws -> LoginResponse {
+        try await request(
+            "POST",
+            path: "auth/login",
+            body: LoginRequest(email: email, password: password),
+            authenticated: false
+        )
+    }
+
+    public func logout() async throws {
+        try await requestVoid("POST", path: "auth/logout")
+    }
+
+    public func fetchCurrentUser() async throws -> UserProfile {
+        try await request("GET", path: "users/me")
+    }
+
+    public func fetchAssetStatistics() async throws -> AssetStatistics {
+        try await request("GET", path: "assets/statistics")
+    }
+
+    // MARK: - Timeline
+
+    public func fetchTimeBuckets(filter: TimelineFilter = .timeline) async throws -> [TimeBucketSummary] {
+        try await request("GET", path: "timeline/buckets", queryItems: filter.queryItems)
+    }
+
+    public func fetchTimeBucket(timeBucket: String, filter: TimelineFilter = .timeline) async throws -> TimeBucketPayload {
+        var items = filter.queryItems
+        items.append(URLQueryItem(name: "timeBucket", value: timeBucket))
+        return try await request("GET", path: "timeline/bucket", queryItems: items)
+    }
+
+    // MARK: - Assets
+
+    public func fetchAsset(id: String) async throws -> Asset {
+        try await request("GET", path: "assets/\(id)")
+    }
+
+    public func updateAsset(id: String, update: UpdateAssetRequest) async throws -> Asset {
+        try await request("PUT", path: "assets/\(id)", body: update)
+    }
+
+    public func updateAssets(_ update: BulkUpdateAssetsRequest) async throws {
+        try await requestVoid("PUT", path: "assets", body: update)
+    }
+
+    public func deleteAssets(ids: [String], force: Bool = false) async throws {
+        try await requestVoid("DELETE", path: "assets", body: BulkDeleteAssetsRequest(ids: ids, force: force))
+    }
+
+    public func restoreAssets(ids: [String]) async throws -> TrashResponse {
+        try await request("POST", path: "trash/restore/assets", body: BulkIDsRequest(ids: ids))
+    }
+
+    public func emptyTrash() async throws -> TrashResponse {
+        try await request("POST", path: "trash/empty")
+    }
+
+    public func fetchData(url: URL) async throws -> Data {
+        let req = authorizedRequest(for: url)
+        let (data, response) = try await transport.data(for: req)
+        try validateStatus(response, data: data)
+        return data
+    }
+
+    // MARK: - Upload & Deduplication
+
+    public func checkBulkUpload(items: [BulkUploadCheckItem]) async throws -> BulkUploadCheckResponse {
+        try await request("POST", path: "assets/bulk-upload-check", body: BulkUploadCheckRequest(assets: items))
+    }
+
+    public func uploadAsset(
+        data fileData: Data,
+        filename: String,
+        mimeType: String,
+        createdAt: Date,
+        modifiedAt: Date,
+        sha1Hex: String? = nil,
+        isFavorite: Bool = false
+    ) async throws -> UploadAssetResponse {
+        let boundary = "Lightwell-\(UUID().uuidString)"
+        var body = Data()
+
+        func appendField(_ name: String, _ value: String) {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(value)\r\n".data(using: .utf8)!)
+        }
+
+        appendField("fileCreatedAt", ImmichDateParser.iso8601String(from: createdAt))
+        appendField("fileModifiedAt", ImmichDateParser.iso8601String(from: modifiedAt))
+        appendField("filename", filename)
+        appendField("isFavorite", isFavorite ? "true" : "false")
+        appendField("visibility", "timeline")
+
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"assetData\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: \(mimeType)\r\n\r\n".data(using: .utf8)!)
+        body.append(fileData)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+        var req = authorizedRequest(for: apiURL(path: "assets"), method: "POST")
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let sha1Hex {
+            req.setValue(sha1Hex, forHTTPHeaderField: "x-immich-checksum")
+        }
+        req.httpBody = body
+
+        let (respData, response) = try await transport.data(for: req)
+        try validateStatus(response, data: respData)
+        do {
+            return try decoder.decode(UploadAssetResponse.self, from: respData)
+        } catch {
+            throw ImmichError.decodingFailed(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Albums
+
+    public func fetchAlbums(shared: Bool? = nil) async throws -> [Album] {
+        var items: [URLQueryItem] = []
+        if let shared {
+            items.append(URLQueryItem(name: "shared", value: shared ? "true" : "false"))
+        }
+        return try await request("GET", path: "albums", queryItems: items)
+    }
+
+    public func fetchAlbum(id: String) async throws -> Album {
+        try await request("GET", path: "albums/\(id)")
+    }
+
+    public func createAlbum(_ payload: CreateAlbumRequest) async throws -> Album {
+        try await request("POST", path: "albums", body: payload)
+    }
+
+    public func updateAlbum(id: String, payload: UpdateAlbumRequest) async throws -> Album {
+        try await request("PATCH", path: "albums/\(id)", body: payload)
+    }
+
+    public func deleteAlbum(id: String) async throws {
+        try await requestVoid("DELETE", path: "albums/\(id)")
+    }
+
+    public func addAssetsToAlbum(albumID: String, assetIDs: [String]) async throws -> [BulkAssetActionResult] {
+        try await request("PUT", path: "albums/\(albumID)/assets", body: BulkIDsRequest(ids: assetIDs))
+    }
+
+    public func removeAssetsFromAlbum(albumID: String, assetIDs: [String]) async throws -> [BulkAssetActionResult] {
+        try await request("DELETE", path: "albums/\(albumID)/assets", body: BulkIDsRequest(ids: assetIDs))
+    }
+
+    // MARK: - Search, Explore, People, Memories, Map
+
+    public func smartSearch(_ payload: SmartSearchRequest) async throws -> SearchResponse {
+        try await request("POST", path: "search/smart", body: payload)
+    }
+
+    public func metadataSearch(_ payload: MetadataSearchRequest) async throws -> SearchResponse {
+        try await request("POST", path: "search/metadata", body: payload)
+    }
+
+    public func fetchExploreData() async throws -> [SearchExploreGroup] {
+        try await request("GET", path: "search/explore")
+    }
+
+    public func fetchCities() async throws -> [Asset] {
+        try await request("GET", path: "search/cities")
+    }
+
+    public func fetchPeople(page: Int = 1, size: Int = 100) async throws -> PeopleResponse {
+        try await request(
+            "GET",
+            path: "people",
+            queryItems: [
+                URLQueryItem(name: "page", value: "\(page)"),
+                URLQueryItem(name: "size", value: "\(size)"),
+            ]
+        )
+    }
+
+    public func fetchMemories() async throws -> [Memory] {
+        try await request("GET", path: "memories")
+    }
+
+    public func fetchMapMarkers(isFavorite: Bool? = nil) async throws -> [MapMarker] {
+        var items: [URLQueryItem] = []
+        if let isFavorite {
+            items.append(URLQueryItem(name: "isFavorite", value: isFavorite ? "true" : "false"))
+        }
+        return try await request("GET", path: "map/markers", queryItems: items)
+    }
+
+    // MARK: - Shared Links
+
+    public func createSharedLink(_ payload: CreateSharedLinkRequest) async throws -> SharedLink {
+        try await request("POST", path: "shared-links", body: payload)
+    }
+
+    nonisolated public func publicShareURL(for link: SharedLink) -> URL {
+        if let slug = link.slug, !slug.isEmpty {
+            return baseURL.appending(path: "s").appending(path: slug)
+        }
+        return baseURL.appending(path: "share").appending(path: link.key)
+    }
+
+    // MARK: - Internal Request Execution
+
+    private func request<T: Decodable>(
+        _ method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        authenticated: Bool = true
+    ) async throws -> T {
+        var req = URLRequest(url: apiURL(path: path, queryItems: queryItems))
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if authenticated {
+            credentials?.apply(to: &req)
+        }
+        let (data, response) = try await transport.data(for: req)
+        try validateStatus(response, data: data)
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            throw ImmichError.decodingFailed("\(path): \(error.localizedDescription)")
+        }
+    }
+
+    private func request<Body: Encodable, T: Decodable>(
+        _ method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        body: Body,
+        authenticated: Bool = true
+    ) async throws -> T {
+        var req = URLRequest(url: apiURL(path: path, queryItems: queryItems))
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(body)
+        if authenticated {
+            credentials?.apply(to: &req)
+        }
+        let (data, response) = try await transport.data(for: req)
+        try validateStatus(response, data: data)
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            throw ImmichError.decodingFailed("\(path): \(error.localizedDescription)")
+        }
+    }
+
+    private func requestVoid(
+        _ method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        authenticated: Bool = true
+    ) async throws {
+        var req = URLRequest(url: apiURL(path: path, queryItems: queryItems))
+        req.httpMethod = method
+        if authenticated {
+            credentials?.apply(to: &req)
+        }
+        let (data, response) = try await transport.data(for: req)
+        try validateStatus(response, data: data)
+    }
+
+    private func requestVoid<Body: Encodable>(
+        _ method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        body: Body,
+        authenticated: Bool = true
+    ) async throws {
+        var req = URLRequest(url: apiURL(path: path, queryItems: queryItems))
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(body)
+        if authenticated {
+            credentials?.apply(to: &req)
+        }
+        let (data, response) = try await transport.data(for: req)
+        try validateStatus(response, data: data)
+    }
+
+    private func validateStatus(_ response: HTTPURLResponse, data: Data) throws {
+        switch response.statusCode {
+        case 200..<300:
+            return
+        case 401:
+            throw ImmichError.unauthorized
+        case 403:
+            throw ImmichError.forbidden
+        case 404:
+            throw ImmichError.notFound
+        default:
+            let msg = (try? decoder.decode(ServerErrorEnvelope.self, from: data))?.message
+            throw ImmichError.serverError(statusCode: response.statusCode, message: msg)
+        }
+    }
+}
