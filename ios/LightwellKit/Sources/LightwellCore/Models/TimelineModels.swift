@@ -211,6 +211,7 @@ public struct TimelineItem: Sendable, Equatable, Hashable, Identifiable {
 /// Filter describing which slice of the Immich timeline to load.
 public enum TimelineFilter: Sendable, Equatable, Hashable {
     case timeline
+    case timelineWithPartners
     case album(id: String)
     case favorites
     case person(id: String)
@@ -221,6 +222,7 @@ public enum TimelineFilter: Sendable, Equatable, Hashable {
     public var cacheKey: String {
         switch self {
         case .timeline: return "timeline"
+        case .timelineWithPartners: return "timeline:partners"
         case .album(let id): return "album:\(id)"
         case .favorites: return "favorites"
         case .person(let id): return "person:\(id)"
@@ -236,6 +238,13 @@ public enum TimelineFilter: Sendable, Equatable, Hashable {
             return [
                 URLQueryItem(name: "visibility", value: "timeline"),
                 URLQueryItem(name: "withStacked", value: "true"),
+                URLQueryItem(name: "order", value: "desc"),
+            ]
+        case .timelineWithPartners:
+            return [
+                URLQueryItem(name: "visibility", value: "timeline"),
+                URLQueryItem(name: "withStacked", value: "true"),
+                URLQueryItem(name: "withPartners", value: "true"),
                 URLQueryItem(name: "order", value: "desc"),
             ]
         case .album(let id):

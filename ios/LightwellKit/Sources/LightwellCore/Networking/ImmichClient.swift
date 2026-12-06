@@ -186,11 +186,49 @@ public actor ImmichClient {
     }
 
     public func fetchServerFeatures() async throws -> ServerFeatures {
-        try await request("GET", path: "server/features")
+        try await request("GET", path: "server/features", authenticated: false)
+    }
+
+    public func fetchServerConfig() async throws -> ServerConfig {
+        try await request("GET", path: "server/config", authenticated: false)
     }
 
     public func fetchServerStorage() async throws -> ServerStorage {
         try await request("GET", path: "server/storage")
+    }
+
+    public func startOAuth(
+        redirectURI: String,
+        state: String,
+        codeChallenge: String
+    ) async throws -> OAuthAuthorizeResponse {
+        try await request(
+            "POST",
+            path: "oauth/authorize",
+            body: OAuthAuthorizeRequest(
+                redirectUri: redirectURI,
+                state: state,
+                codeChallenge: codeChallenge
+            ),
+            authenticated: false
+        )
+    }
+
+    public func finishOAuth(
+        callbackURL: String,
+        state: String,
+        codeVerifier: String
+    ) async throws -> LoginResponse {
+        try await request(
+            "POST",
+            path: "oauth/callback",
+            body: OAuthCallbackRequest(
+                url: callbackURL,
+                state: state,
+                codeVerifier: codeVerifier
+            ),
+            authenticated: false
+        )
     }
 
     public func login(email: String, password: String) async throws -> LoginResponse {
@@ -210,8 +248,22 @@ public actor ImmichClient {
         try await request("GET", path: "users/me")
     }
 
-    public func fetchAssetStatistics() async throws -> AssetStatistics {
-        try await request("GET", path: "assets/statistics")
+    public func fetchAssetStatistics(
+        isFavorite: Bool? = nil,
+        isTrashed: Bool? = nil,
+        visibility: AssetVisibility? = nil
+    ) async throws -> AssetStatistics {
+        var items: [URLQueryItem] = []
+        if let isFavorite {
+            items.append(URLQueryItem(name: "isFavorite", value: isFavorite ? "true" : "false"))
+        }
+        if let isTrashed {
+            items.append(URLQueryItem(name: "isTrashed", value: isTrashed ? "true" : "false"))
+        }
+        if let visibility {
+            items.append(URLQueryItem(name: "visibility", value: visibility.rawValue))
+        }
+        return try await request("GET", path: "assets/statistics", queryItems: items)
     }
 
     // MARK: - Timeline
@@ -389,8 +441,16 @@ public actor ImmichClient {
 
     // MARK: - Shared Links
 
+    public func fetchSharedLinks() async throws -> [SharedLink] {
+        try await request("GET", path: "shared-links")
+    }
+
     public func createSharedLink(_ payload: CreateSharedLinkRequest) async throws -> SharedLink {
         try await request("POST", path: "shared-links", body: payload)
+    }
+
+    public func deleteSharedLink(id: String) async throws {
+        try await requestVoid("DELETE", path: "shared-links/\(id)")
     }
 
     nonisolated public func publicShareURL(for link: SharedLink) -> URL {
@@ -398,6 +458,70 @@ public actor ImmichClient {
             return baseURL.appending(path: "s").appending(path: slug)
         }
         return baseURL.appending(path: "share").appending(path: link.key)
+    }
+
+    // MARK: - Album Activities & Comments
+
+    public func fetchActivities(albumID: String, assetID: String? = nil) async throws -> [AlbumActivity] {
+        var items = [URLQueryItem(name: "albumId", value: albumID)]
+        if let assetID {
+            items.append(URLQueryItem(name: "assetId", value: assetID))
+        }
+        return try await request("GET", path: "activities", queryItems: items)
+    }
+
+    public func fetchActivityStatistics(albumID: String, assetID: String? = nil) async throws -> ActivityStatistics {
+        var items = [URLQueryItem(name: "albumId", value: albumID)]
+        if let assetID {
+            items.append(URLQueryItem(name: "assetId", value: assetID))
+        }
+        return try await request("GET", path: "activities/statistics", queryItems: items)
+    }
+
+    public func createActivity(_ payload: CreateActivityRequest) async throws -> AlbumActivity {
+        try await request("POST", path: "activities", body: payload)
+    }
+
+    public func deleteActivity(id: String) async throws {
+        try await requestVoid("DELETE", path: "activities/\(id)")
+    }
+
+    // MARK: - Duplicates, Partners, Tags, People & Random
+
+    public func fetchDuplicates() async throws -> [DuplicateGroup] {
+        try await request("GET", path: "duplicates")
+    }
+
+    public func fetchPartners(direction: PartnerDirection = .sharedBy) async throws -> [Partner] {
+        try await request(
+            "GET",
+            path: "partners",
+            queryItems: [URLQueryItem(name: "direction", value: direction.rawValue)]
+        )
+    }
+
+    public func fetchTags() async throws -> [Tag] {
+        try await request("GET", path: "tags")
+    }
+
+    public func createTag(_ payload: CreateTagRequest) async throws -> Tag {
+        try await request("POST", path: "tags", body: payload)
+    }
+
+    public func tagAssets(tagID: String, assetIDs: [String]) async throws -> [BulkAssetActionResult] {
+        try await request("PUT", path: "tags/\(tagID)/assets", body: BulkIDsRequest(ids: assetIDs))
+    }
+
+    public func untagAssets(tagID: String, assetIDs: [String]) async throws -> [BulkAssetActionResult] {
+        try await request("DELETE", path: "tags/\(tagID)/assets", body: BulkIDsRequest(ids: assetIDs))
+    }
+
+    public func updatePerson(id: String, payload: UpdatePersonRequest) async throws -> Person {
+        try await request("PUT", path: "people/\(id)", body: payload)
+    }
+
+    public func fetchRandomAssets(size: Int = 8) async throws -> [Asset] {
+        try await request("POST", path: "search/random", body: RandomSearchRequest(size: size, type: .image))
     }
 
     // MARK: - Internal Request Execution

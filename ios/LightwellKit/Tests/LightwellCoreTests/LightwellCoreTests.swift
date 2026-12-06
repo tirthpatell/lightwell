@@ -204,4 +204,75 @@ struct LightwellCoreTests {
         #expect(exif.exposureSpecs == ["23 mm", "ƒ/2", "1/500 s", "ISO 200"])
         #expect(exif.hasCoordinates == true)
     }
+
+    @Test("Decodes activities, duplicates, tags, shared links, and OAuth config")
+    func v2EndpointDecoding() async throws {
+        let transport = MockHTTPTransport { req in
+            let path = req.url!.path
+            if path.hasSuffix("/api/server/config") {
+                return (200, Data(#"{"oauthButtonText":"Sign in with Authentik","loginPageMessage":"Welcome","trashDays":90,"externalDomain":"https://photos.example.com","maintenanceMode":false}"#.utf8))
+            }
+            if path.hasSuffix("/api/oauth/authorize") {
+                return (201, Data(#"{"url":"https://idp.example.com/authorize?state=abc"}"#.utf8))
+            }
+            if path.hasSuffix("/api/activities") {
+                return (200, Data(#"[{"id":"act-1","assetId":null,"comment":"Great shot!","createdAt":"2026-12-06T18:00:00.000Z","type":"comment","user":{"id":"u1","email":"a@b.com","name":"Alex","profileImagePath":"","avatarColor":"blue"}}]"#.utf8))
+            }
+            if path.hasSuffix("/api/duplicates") {
+                return (200, Data(#"[{"duplicateId":"dup-1","assets":[],"suggestedKeepAssetIds":["asset-1"]}]"#.utf8))
+            }
+            if path.hasSuffix("/api/tags") {
+                return (200, Data(##"[{"id":"tag-1","name":"Travel","value":"Travel","color":"#3B82F6"}]"##.utf8))
+            }
+            if path.hasSuffix("/api/shared-links") {
+                return (200, Data(#"[{"id":"sl-1","key":"secret-key","type":"ALBUM","description":"Trip","expiresAt":null,"allowDownload":true,"allowUpload":false,"showMetadata":true,"slug":null}]"#.utf8))
+            }
+            return (404, Data())
+        }
+
+        let client = ImmichClient(
+            baseURL: URL(string: "https://photos.example.com")!,
+            credentials: ImmichCredentials(method: .sessionToken, secret: "tok"),
+            transport: transport
+        )
+
+        let config = try await client.fetchServerConfig()
+        #expect(config.oauthButtonText == "Sign in with Authentik")
+        #expect(config.trashDays == 90)
+
+        let oauth = try await client.startOAuth(redirectURI: "lightwell://oauth-callback", state: "s1", codeChallenge: "c1")
+        #expect(oauth.url.contains("idp.example.com"))
+
+        let activities = try await client.fetchActivities(albumID: "alb-1")
+        #expect(activities.count == 1)
+        #expect(activities[0].type == .comment)
+        #expect(activities[0].comment == "Great shot!")
+
+        let duplicates = try await client.fetchDuplicates()
+        #expect(duplicates.count == 1)
+        #expect(duplicates[0].suggestedKeepAssetIds == ["asset-1"])
+
+        let tags = try await client.fetchTags()
+        #expect(tags.count == 1)
+        #expect(tags[0].name == "Travel")
+
+        let links = try await client.fetchSharedLinks()
+        #expect(links.count == 1)
+        #expect(links[0].displayTitle == "Trip")
+        #expect(client.publicShareURL(for: links[0]).absoluteString == "https://photos.example.com/share/secret-key")
+    }
+
+    @Test("Round-trips WidgetPhotoSnapshot cleanly")
+    func widgetSnapshotCodable() throws {
+        let snap = WidgetPhotoSnapshot(
+            id: "asset-42",
+            title: "Kyoto, Japan",
+            subtitle: "Nov 2026",
+            captureDate: Date(timeIntervalSince1970: 1_760_000_000),
+            imageFileName: "asset-42.jpg"
+        )
+        let data = try JSONEncoder().encode([snap])
+        let decoded = try JSONDecoder().decode([WidgetPhotoSnapshot].self, from: data)
+        #expect(decoded == [snap])
+    }
 }

@@ -256,6 +256,22 @@ public struct SharedLink: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let allowUpload: Bool
     public let showMetadata: Bool
     public let slug: String?
+    public let album: Album?
+    public let assets: [Asset]?
+
+    public var displayTitle: String {
+        if let desc = description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+            return desc
+        }
+        if let albumName = album?.albumName, !albumName.isEmpty {
+            return albumName
+        }
+        return type == "ALBUM" ? "Shared Album" : "Shared Photos"
+    }
+
+    public var coverAssetID: String? {
+        album?.albumThumbnailAssetId ?? assets?.first?.id
+    }
 }
 
 public struct CreateSharedLinkRequest: Codable, Sendable {
@@ -319,4 +335,127 @@ public struct BulkUploadCheckResponse: Codable, Sendable, Equatable {
 
 public struct TrashResponse: Codable, Sendable, Equatable {
     public let count: Int
+}
+
+// MARK: - Album Activities & Comments
+
+public enum ActivityType: String, Codable, Sendable, Hashable {
+    case comment
+    case like
+}
+
+public struct AlbumActivity: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let assetId: String?
+    public let comment: String?
+    public let createdAt: String
+    public let type: ActivityType
+    public let user: UserProfile
+
+    public var createdDate: Date? {
+        ImmichDateParser.parse(createdAt)
+    }
+}
+
+public struct CreateActivityRequest: Codable, Sendable {
+    public let albumId: String
+    public let assetId: String?
+    public let type: ActivityType
+    public let comment: String?
+
+    public init(albumId: String, assetId: String? = nil, type: ActivityType, comment: String? = nil) {
+        self.albumId = albumId
+        self.assetId = assetId
+        self.type = type
+        self.comment = comment
+    }
+}
+
+public struct ActivityStatistics: Codable, Sendable, Equatable {
+    public let comments: Int
+    public let likes: Int
+
+    public init(comments: Int = 0, likes: Int = 0) {
+        self.comments = comments
+        self.likes = likes
+    }
+}
+
+// MARK: - Duplicates, Partners, Tags, People Updates
+
+public struct DuplicateGroup: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let duplicateId: String
+    public let assets: [Asset]
+    public let suggestedKeepAssetIds: [String]?
+
+    public var id: String { duplicateId }
+}
+
+public enum PartnerDirection: String, Sendable {
+    case sharedBy = "shared-by"
+    case sharedWith = "shared-with"
+}
+
+public struct Partner: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let email: String
+    public let name: String
+    public let inTimeline: Bool?
+    public let avatarColor: String?
+    public let profileImagePath: String?
+}
+
+public struct CreateTagRequest: Codable, Sendable {
+    public let name: String
+    public let color: String?
+
+    public init(name: String, color: String? = nil) {
+        self.name = name
+        self.color = color
+    }
+}
+
+public struct UpdatePersonRequest: Codable, Sendable {
+    public let name: String?
+    public let isFavorite: Bool?
+    public let isHidden: Bool?
+
+    public init(name: String? = nil, isFavorite: Bool? = nil, isHidden: Bool? = nil) {
+        self.name = name
+        self.isFavorite = isFavorite
+        self.isHidden = isHidden
+    }
+}
+
+public struct RandomSearchRequest: Codable, Sendable {
+    public let size: Int
+    public let type: AssetType?
+
+    public init(size: Int = 12, type: AssetType? = .image) {
+        self.size = size
+        self.type = type
+    }
+}
+
+/// Persisted snapshot shared between the Lightwell app and its WidgetKit extension.
+public struct WidgetPhotoSnapshot: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let title: String
+    public let subtitle: String?
+    public let captureDate: Date?
+    public let imageFileName: String
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String?,
+        captureDate: Date?,
+        imageFileName: String
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.captureDate = captureDate
+        self.imageFileName = imageFileName
+    }
 }

@@ -252,3 +252,62 @@ public struct AssetStatistics: Codable, Sendable, Equatable {
         self.total = total
     }
 }
+
+public struct ServerConfig: Codable, Sendable, Equatable {
+    public let oauthButtonText: String
+    public let loginPageMessage: String
+    public let trashDays: Int
+    public let externalDomain: String
+    public let maintenanceMode: Bool
+
+    public init(
+        oauthButtonText: String = "Login with OAuth",
+        loginPageMessage: String = "",
+        trashDays: Int = 30,
+        externalDomain: String = "",
+        maintenanceMode: Bool = false
+    ) {
+        self.oauthButtonText = oauthButtonText
+        self.loginPageMessage = loginPageMessage
+        self.trashDays = trashDays
+        self.externalDomain = externalDomain
+        self.maintenanceMode = maintenanceMode
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        oauthButtonText = try c.decodeIfPresent(String.self, forKey: .oauthButtonText) ?? "Login with OAuth"
+        loginPageMessage = try c.decodeIfPresent(String.self, forKey: .loginPageMessage) ?? ""
+        trashDays = try c.decodeIfPresent(Int.self, forKey: .trashDays) ?? 30
+        externalDomain = try c.decodeIfPresent(String.self, forKey: .externalDomain) ?? ""
+        maintenanceMode = try c.decodeIfPresent(Bool.self, forKey: .maintenanceMode) ?? false
+    }
+}
+
+public struct OAuthAuthorizeRequest: Codable, Sendable {
+    public let redirectUri: String
+    public let state: String?
+    public let codeChallenge: String?
+
+    public init(redirectUri: String, state: String? = nil, codeChallenge: String? = nil) {
+        self.redirectUri = redirectUri
+        self.state = state
+        self.codeChallenge = codeChallenge
+    }
+}
+
+public struct OAuthAuthorizeResponse: Codable, Sendable, Equatable {
+    public let url: String
+}
+
+public struct OAuthCallbackRequest: Codable, Sendable {
+    public let url: String
+    public let state: String?
+    public let codeVerifier: String?
+
+    public init(url: String, state: String? = nil, codeVerifier: String? = nil) {
+        self.url = url
+        self.state = state
+        self.codeVerifier = codeVerifier
+    }
+}

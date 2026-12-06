@@ -1,0 +1,84 @@
+import Foundation
+import LightwellCore
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
+
+/// Persists a small set of featured photo snapshots and preview images so the
+/// Lightwell WidgetKit extension renders instantly offline without network calls.
+public actor WidgetSnapshotStore {
+    public static let appGroupIdentifier = "group.app.lightwell.shared"
+
+    private let rootDirectory: URL
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    public init(directory: URL? = nil) {
+        let base = directory ?? Self.resolveContainerURL()
+        self.rootDirectory = base.appending(path: "WidgetSnapshots", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+    }
+
+    public static func resolveContainerURL() -> URL {
+        if let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier) {
+            return group
+        }
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches.appending(path: "Lightwell", directoryHint: .isDirectory)
+    }
+
+    public func updateSnapshots(from assets: [Asset], client: ImmichClient) async {
+        let candidates = assets.filter { !$0.isVideo }.prefix(6)
+        guard !candidates.isEmpty else { return }
+
+        var snapshots: [WidgetPhotoSnapshot] = []
+        for asset in candidates {
+            let fileName = "\(asset.id).jpg"
+            let destURL = rootDirectory.appending(path: fileName)
+            if !FileManager.default.fileExists(atPath: destURL.path) {
+                let url = client.thumbnailURL(assetID: asset.id, size: .preview)
+                guard let data = try? await client.fetchData(url: url) else { continue }
+                try? data.write(to: destURL, options: .atomic)
+            }
+
+            let location = asset.exifInfo?.locationSummary
+            let dateStr = asset.captureDate?.formatted(.dateTime.month(.abbreviated).year())
+            let title = location ?? dateStr ?? "Featured Photo"
+            let subtitle = location != nil ? dateStr : nil
+
+            snapshots.append(
+                WidgetPhotoSnapshot(
+                    id: asset.id,
+                    title: title,
+                    subtitle: subtitle,
+                    captureDate: asset.captureDate,
+                    imageFileName: fileName
+                )
+            )
+        }
+
+        guard !snapshots.isEmpty, let data = try? encoder.encode(snapshots) else { return }
+        let manifestURL = rootDirectory.appending(path: "snapshots.json")
+        try? data.write(to: manifestURL, options: .atomic)
+
+        #if canImport(WidgetKit)
+        WidgetCenter.shared.reloadAllTimelines()
+        #endif
+    }
+
+    public nonisolated static func loadSnapshots() -> [(snapshot: WidgetPhotoSnapshot, imageURL: URL)] {
+        let dir = resolveContainerURL().appending(path: "WidgetSnapshots", directoryHint: .isDirectory)
+        let manifestURL = dir.appending(path: "snapshots.json")
+        guard let data = try? Data(contentsOf: manifestURL),
+              let items = try? JSONDecoder().decode([WidgetPhotoSnapshot].self, from: data)
+        else {
+            return []
+        }
+        return items.compactMap { snap in
+            let url = dir.appending(path: snap.imageFileName)
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return (snap, url)
+        }
+    }
+}
