@@ -20,6 +20,8 @@ struct AssetViewerView: View {
     @State private var showInspector = false
     @State private var showAddToAlbum = false
     @State private var showDeleteConfirm = false
+    @State private var showSimilarSheet = false
+    @State private var showStackSheet = false
     @State private var shareFileURL: URL?
     @State private var shareLinkURL: URL?
     @State private var isPreparingExport = false
@@ -159,6 +161,27 @@ struct AssetViewerView: View {
                 AddToAlbumPickerSheet(assetIDs: [item.id])
             }
         }
+        .sheet(isPresented: $showSimilarSheet) {
+            if let item = currentItem {
+                SimilarPhotosSheet(sourceAssetID: item.id) { selectedItems, idx in
+                    showSimilarSheet = false
+                    items = selectedItems
+                    currentIndex = idx
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+        }
+        .sheet(isPresented: $showStackSheet) {
+            if let stackID = currentAsset?.stack?.id {
+                StackDetailSheet(stackID: stackID) {
+                    showStackSheet = false
+                    appState.notifyLibraryChanged()
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+        }
         .sheet(isPresented: Binding(
             get: { shareFileURL != nil || shareLinkURL != nil },
             set: { if !$0 { shareFileURL = nil; shareLinkURL = nil } }
@@ -220,7 +243,28 @@ struct AssetViewerView: View {
                     .background(.ultraThinMaterial, in: Capsule())
             }
 
+            if let stack = currentAsset?.stack, stack.assetCount > 1 {
+                Button {
+                    Haptics.selection()
+                    showStackSheet = true
+                } label: {
+                    Label("\(stack.assetCount)", systemImage: "square.stack.fill")
+                        .font(.caption2.bold().monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+            }
+
             Menu {
+                Button {
+                    Haptics.selection()
+                    showSimilarSheet = true
+                } label: {
+                    Label("Find Similar Photos", systemImage: "sparkles.rectangle.stack")
+                }
+
                 Button {
                     showAddToAlbum = true
                 } label: {
@@ -239,6 +283,8 @@ struct AssetViewerView: View {
                     Label("Create Share Link", systemImage: "link")
                 }
 
+                Divider()
+
                 Button {
                     Task { await toggleArchiveCurrent() }
                 } label: {
@@ -246,6 +292,16 @@ struct AssetViewerView: View {
                     Label(
                         isArchived ? "Unarchive" : "Archive",
                         systemImage: isArchived ? "tray.and.arrow.up" : "archivebox"
+                    )
+                }
+
+                Button {
+                    Task { await toggleLockedCurrent() }
+                } label: {
+                    let isLocked = (currentAsset?.effectiveVisibility ?? currentItem?.visibility) == .locked
+                    Label(
+                        isLocked ? "Remove from Locked Folder" : "Move to Locked Folder",
+                        systemImage: isLocked ? "lock.open" : "lock"
                     )
                 }
             } label: {
@@ -432,6 +488,25 @@ struct AssetViewerView: View {
             Haptics.success()
             appState.notifyLibraryChanged()
             appState.showToast(nextVis == .archive ? "Archived" : "Unarchived", icon: "archivebox.fill")
+        } catch {
+            Haptics.error()
+            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+        }
+    }
+
+    private func toggleLockedCurrent() async {
+        guard let item = currentItem, let client = appState.activeClient else { return }
+        let currentlyLocked = (currentAsset?.effectiveVisibility ?? item.visibility) == .locked
+        let nextVis: AssetVisibility = currentlyLocked ? .timeline : .locked
+        do {
+            let updated = try await client.updateAsset(id: item.id, update: UpdateAssetRequest(visibility: nextVis))
+            detailCache[item.id] = updated
+            Haptics.success()
+            appState.notifyLibraryChanged()
+            appState.showToast(
+                nextVis == .locked ? "Moved to Locked Folder" : "Removed from Locked Folder",
+                icon: nextVis == .locked ? "lock.fill" : "lock.open.fill"
+            )
         } catch {
             Haptics.error()
             appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")

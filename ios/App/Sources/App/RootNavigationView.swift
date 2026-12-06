@@ -20,7 +20,9 @@ enum SidebarTab: Hashable {
     case tags
     case sharedLinks
     case duplicates
+    case largeFiles
     case archive
+    case locked
     case trash
     case album(String)
 }
@@ -194,6 +196,9 @@ struct RootNavigationView: View {
                 Tab("Duplicates", systemImage: "sparkles.rectangle.stack", value: SidebarTab.duplicates) {
                     NavigationStack { DuplicatesView() }
                 }
+                Tab("Large Files", systemImage: "externaldrive", value: SidebarTab.largeFiles) {
+                    NavigationStack { LargeFilesScreen() }
+                }
                 Tab("Archive", systemImage: "archivebox", value: SidebarTab.archive) {
                     NavigationStack {
                         TimelineScreen(
@@ -204,6 +209,9 @@ struct RootNavigationView: View {
                             emptyMessage: "Archived items are hidden from your main timeline."
                         )
                     }
+                }
+                Tab("Locked Folder", systemImage: "lock", value: SidebarTab.locked) {
+                    NavigationStack { LockedFolderScreen() }
                 }
                 Tab("Trash", systemImage: "trash", value: SidebarTab.trash) {
                     NavigationStack {

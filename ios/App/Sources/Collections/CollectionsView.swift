@@ -272,6 +272,17 @@ struct CollectionsView: View {
                 Divider().padding(.leading, 54)
 
                 utilityRow(
+                    title: "Large Files",
+                    icon: "externaldrive.fill",
+                    iconColor: .purple,
+                    badge: nil
+                ) {
+                    LargeFilesScreen()
+                }
+
+                Divider().padding(.leading, 54)
+
+                utilityRow(
                     title: "Archive",
                     icon: "archivebox.fill",
                     iconColor: .teal,
@@ -284,6 +295,17 @@ struct CollectionsView: View {
                         emptyTitle: "No Archived Items",
                         emptyMessage: "Archived photos and videos are hidden from your main timeline."
                     )
+                }
+
+                Divider().padding(.leading, 54)
+
+                utilityRow(
+                    title: "Locked Folder",
+                    icon: "lock.fill",
+                    iconColor: .gray,
+                    badge: nil
+                ) {
+                    LockedFolderScreen()
                 }
 
                 Divider().padding(.leading, 54)
@@ -346,6 +368,7 @@ struct CollectionsView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

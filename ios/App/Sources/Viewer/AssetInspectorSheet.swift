@@ -15,12 +15,18 @@ struct AssetInspectorSheet: View {
     @State private var descriptionText = ""
     @State private var isSavingDescription = false
     @State private var hasInitializedDescription = false
+    @State private var ocrBoxes: [AssetOCRBox] = []
+    @State private var currentRating: Int = 0
 
     var body: some View {
         NavigationStack {
             List {
                 dateAndFileSection
+                ratingSection
                 descriptionSection
+                if !ocrBoxes.isEmpty {
+                    ocrSection
+                }
                 if let exif = asset?.exifInfo, exif.cameraSummary != nil || !exif.exposureSpecs.isEmpty {
                     cameraSection(exif)
                 }
@@ -46,11 +52,19 @@ struct AssetInspectorSheet: View {
             .onAppear {
                 if !hasInitializedDescription {
                     descriptionText = asset?.exifInfo?.description ?? ""
+                    currentRating = asset?.exifInfo?.rating ?? 0
                     hasInitializedDescription = true
                 }
             }
             .onChange(of: asset?.id) { _, _ in
                 descriptionText = asset?.exifInfo?.description ?? ""
+                currentRating = asset?.exifInfo?.rating ?? 0
+            }
+            .task(id: item.id) {
+                guard let client = appState.activeClient else { return }
+                if let boxes = try? await client.fetchAssetOCR(id: item.id) {
+                    ocrBoxes = boxes.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                }
             }
         }
     }
@@ -87,6 +101,71 @@ struct AssetInspectorSheet: View {
             if item.isVideo, let duration = asset?.duration ?? item.duration, duration.seconds > 0 {
                 LabeledContent("Duration", value: duration.formattedBadge)
             }
+        }
+    }
+
+    private var ratingSection: some View {
+        Section("Rating") {
+            HStack(spacing: 12) {
+                ForEach(1...5, id: \.self) { star in
+                    Button {
+                        Task { await updateRating(star == currentRating ? 0 : star) }
+                    } label: {
+                        Image(systemName: currentRating >= star ? "star.fill" : "star")
+                            .font(.title3)
+                            .foregroundStyle(currentRating >= star ? .orange : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(star) \(star == 1 ? "Star" : "Stars")")
+                }
+                Spacer()
+                if currentRating > 0 {
+                    Text("\(currentRating) / 5")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var ocrSection: some View {
+        let joinedText = ocrBoxes.map(\.text).joined(separator: " ")
+        return Section {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(joinedText)
+                    .font(.subheadline)
+                    .textSelection(.enabled)
+
+                Button {
+                    UIPasteboard.general.string = joinedText
+                    Haptics.success()
+                    appState.showToast("Text copied", icon: "doc.on.doc")
+                } label: {
+                    Label("Copy Detected Text", systemImage: "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.vertical, 4)
+        } header: {
+            Label("Detected Text (OCR)", systemImage: "doc.text.viewfinder")
+        }
+    }
+
+    private func updateRating(_ newRating: Int) async {
+        guard let client = appState.activeClient else { return }
+        Haptics.selection()
+        currentRating = newRating
+        do {
+            let updated = try await client.updateAsset(
+                id: item.id,
+                update: UpdateAssetRequest(rating: newRating)
+            )
+            onAssetUpdated(updated)
+        } catch {
+            Haptics.error()
+            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
         }
     }
 

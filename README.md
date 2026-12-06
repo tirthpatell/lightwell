@@ -12,7 +12,8 @@
 - **Progressive HDR Viewer, Live Photos & Native Video** — Instant thumbnail-to-preview-to-original zoom pipeline, filmstrip scrubber, double-tap zoom, swipe-down dismiss, long-press Live Photo playback, authenticated `AVPlayer` video playback, EXIF + MapKit + Tags inspector sheet, sharing, and Save to Apple Photos.
 - **Automatic Camera Roll Backup** — PhotoKit library scanner with album selection, Wi-Fi-only guard, SHA-1 duplicate pre-check, animated progress ring, and background sync scheduling.
 - **Multi-Server, OAuth SSO & Privacy Lock** — Connect multiple self-hosted Immich accounts via Email/Password, API Key, or OAuth 2.0 + PKCE (`ASWebAuthenticationSession`), optional local LAN URL switching, and Face ID / Touch ID app lock.
-- **Collections, Collaboration & Widgets** — Animated Memories stories, Albums with activity/comments & likes, Shared Links manager, Duplicate Finder, Tags browser, People management, interactive Photo Map, Partner Photos toggle, Smart + Metadata search, and Small/Medium/Large Home Screen Photo Widgets.
+- **Full-Parity Search & Discovery** — Smart CLIP context search, OCR text-in-image search, Filename/Caption search, Find Similar Photos, and live server-backed filter pickers for Country/State/City, Camera Make/Model/Lens, Date Range, Star Rating, Motion/Live Photos, Not-in-Album, People, Albums, and Tags.
+- **Collections, Collaboration, Privacy & Widgets** — Animated Memories stories, Albums with activity/comments & likes, Shared Links manager, Duplicate Finder, Large Files scanner, Locked Folder (PIN/password session elevation), Photo Stacks, Tags browser, People management, interactive Photo Map, Partner Photos toggle, OCR text extraction in Info, and Small/Medium/Large Home Screen Photo Widgets.
 
 ## Requirements
 

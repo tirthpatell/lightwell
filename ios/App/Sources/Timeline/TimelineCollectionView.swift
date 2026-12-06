@@ -612,6 +612,19 @@ private final class TimelinePhotoCell: UICollectionViewCell {
         return label
     }()
 
+    private let stackBadge: UILabel = {
+        let label = UILabel()
+        label.font = .monospacedDigitSystemFont(ofSize: 10, weight: .bold)
+        label.textColor = .white
+        label.backgroundColor = UIColor.black.withAlphaComponent(0.58)
+        label.layer.cornerRadius = 5
+        label.layer.masksToBounds = true
+        label.textAlignment = .center
+        label.isHidden = true
+        label.translatesAutoresizingMaskIntoConstraints = false
+        return label
+    }()
+
     private let selectionOverlay: UIView = {
         let v = UIView()
         v.backgroundColor = UIColor.white.withAlphaComponent(0.22)
@@ -635,6 +648,7 @@ private final class TimelinePhotoCell: UICollectionViewCell {
         contentView.addSubview(imageView)
         contentView.addSubview(favoriteIcon)
         contentView.addSubview(livePhotoIcon)
+        contentView.addSubview(stackBadge)
         contentView.addSubview(durationLabel)
         contentView.addSubview(selectionOverlay)
         contentView.addSubview(selectionBadge)
@@ -650,6 +664,10 @@ private final class TimelinePhotoCell: UICollectionViewCell {
 
             livePhotoIcon.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 6),
             livePhotoIcon.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
+
+            stackBadge.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -5),
+            stackBadge.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 5),
+            stackBadge.heightAnchor.constraint(equalToConstant: 17),
 
             durationLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -5),
             durationLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -5),
@@ -678,6 +696,7 @@ private final class TimelinePhotoCell: UICollectionViewCell {
         imageView.image = nil
         favoriteIcon.isHidden = true
         livePhotoIcon.isHidden = true
+        stackBadge.isHidden = true
         durationLabel.isHidden = true
         selectionOverlay.isHidden = true
         selectionBadge.isHidden = true
@@ -690,6 +709,7 @@ private final class TimelinePhotoCell: UICollectionViewCell {
         imageView.image = nil
         favoriteIcon.isHidden = true
         livePhotoIcon.isHidden = true
+        stackBadge.isHidden = true
         durationLabel.isHidden = true
         selectionOverlay.isHidden = true
         selectionBadge.isHidden = true
@@ -707,6 +727,12 @@ private final class TimelinePhotoCell: UICollectionViewCell {
     ) {
         favoriteIcon.isHidden = !item.isFavorite
         livePhotoIcon.isHidden = !item.isLivePhoto
+        if item.stackCount > 1 {
+            stackBadge.text = " ⧉ \(item.stackCount) "
+            stackBadge.isHidden = false
+        } else {
+            stackBadge.isHidden = true
+        }
 
         if item.isVideo, let duration = item.duration, duration.seconds > 0 {
             durationLabel.text = " \(duration.formattedBadge) "

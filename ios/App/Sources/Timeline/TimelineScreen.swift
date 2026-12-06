@@ -298,6 +298,28 @@ struct TimelineScreen: View {
                 .disabled(ids.isEmpty)
                 .accessibilityLabel("Add to Album")
 
+                if ids.count >= 2 {
+                    Button {
+                        Task {
+                            guard let client = appState.activeClient else { return }
+                            do {
+                                _ = try await client.createStack(assetIDs: ids)
+                                Haptics.success()
+                                model.clearSelection()
+                                appState.notifyLibraryChanged()
+                                appState.showToast("Stacked \(ids.count) photos", icon: "square.stack.fill")
+                            } catch {
+                                Haptics.error()
+                                appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "square.stack.3d.up")
+                            .font(.title3)
+                    }
+                    .accessibilityLabel("Stack Selected")
+                }
+
                 Button {
                     Task {
                         do {
