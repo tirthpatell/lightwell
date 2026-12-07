@@ -1,0 +1,26 @@
+name: Feature Request
+description: Suggest a new feature or improvement for Lightwell.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe the workflow or problem this feature would help with.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you envision this working on iPhone and/or iPad.
+    validations:
+      required: true
+
+  - type: textarea
+    id: immich_api
+    attributes:
+      label: Immich server support (optional)
+      description: If this relies on a specific Immich API endpoint or server version, note it here.

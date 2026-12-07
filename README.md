@@ -1,55 +1,137 @@
-# Lightwell
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="ios/App/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-Dark.png">
+    <img src="ios/App/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png" alt="Lightwell App Icon" width="112" height="112" style="border-radius: 24px;">
+  </picture>
+</p>
 
-**Lightwell** is an open-source, native SwiftUI & UIKit client for [Immich](https://immich.app/) on iPhone and iPad.
+<h1 align="center">Lightwell</h1>
 
-> **Unofficial Client Notice:** Lightwell is an independent, community-built application compatible with self-hosted Immich servers. It is not affiliated with, endorsed by, or sponsored by Immich or FUTO.
+<p align="center">
+  <strong>An open-source, native SwiftUI &amp; UIKit iPhone and iPad client for self-hosted <a href="https://immich.app/">Immich</a> servers.</strong>
+</p>
 
-## Highlights
+<p align="center">
+  <img src="https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6">
+  <img src="https://img.shields.io/badge/iOS%20%2F%20iPadOS-26.0%2B-007AFF?style=flat-square&logo=apple&logoColor=white" alt="iOS 26+">
+  <img src="https://img.shields.io/badge/Dependencies-Zero-34C759?style=flat-square" alt="Zero Dependencies">
+  <img src="https://img.shields.io/badge/Immich-v3.x-4250AF?style=flat-square" alt="Immich v3.x">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="Apache-2.0 License"></a>
+</p>
 
-- **Pure Swift 6, Zero Third-Party Dependencies** — Built directly on Apple system frameworks (SwiftUI, UIKit, ImageIO, AVFoundation, MapKit, PhotosUI, PhotoKit, AuthenticationServices, LocalAuthentication, WidgetKit, BackgroundTasks, CryptoKit, Security, SQLite3).
-- **First-Class iPhone & iPad Support** — Three-tab Liquid Glass navigation on iPhone; adaptive sidebar (`TabSection`s + live albums) and hardware keyboard shortcuts on iPad.
-- **High-Performance Timeline** — `UICollectionView` grid driven by Immich `/timeline/buckets` counts with on-demand columnar bucket loading, SQLite cold-start mirroring, pinch-to-zoom column density, ThumbHash placeholders with smooth crossfades, long-press context menus, and a right-edge month/year scrubber with tactile haptics.
-- **Progressive HDR Viewer, Non-Destructive Editing, Live Photos & Slideshow** — Instant thumbnail-to-preview-to-original zoom pipeline, filmstrip scrubber, double-tap zoom, swipe-down dismiss, long-press Live Photo playback, authenticated `AVPlayer` video playback, non-destructive Crop/Rotate/Mirror editing (`/api/assets/{id}/edits`), timed Slideshow mode, EXIF + MapKit + Date/Location editing + OCR + Tags inspector, sharing, and Save to Apple Photos.
-- **Automatic Camera Roll Backup & Share Sheet Extension** — PhotoKit library scanner with album selection, Wi-Fi-only guard, SHA-1 duplicate pre-check, animated progress ring, `BGTaskScheduler` refresh, plus a native iOS Share Extension (`LightwellShareExtension`) to upload directly from Apple Photos, Files, or Safari.
-- **Multi-Server, Auto Local ↔ External URL Switching, OAuth SSO & Privacy Lock** — Connect multiple self-hosted Immich accounts via Email/Password, API Key, or OAuth 2.0 + PKCE (`ASWebAuthenticationSession`), automatic LAN reachability switching with external fallback, and Face ID / Touch ID app lock.
-- **Full-Parity Search & Discovery** — Smart CLIP context search, OCR text-in-image search, Filename/Caption search, Find Similar Photos, and live server-backed filter pickers for Country/State/City, Camera Make/Model/Lens, Date Range, Star Rating, Motion/Live Photos, Not-in-Album, People, Albums, and Tags.
-- **Collections, Collaboration, Offline Albums & Widgets** — Animated Memories stories, Albums (All/My/Shared tabs, collaborator roles, activity/comments & likes, Offline Pinning), Shared Links manager, Duplicate Finder, Large Files scanner, Locked Folder (PIN/password session elevation), Photo Stacks, Tags browser, People management, interactive Photo Map, Partner Photos toggle, and Small/Medium/Large Home Screen Photo Widgets.
+> [!NOTE]
+> **Unofficial Client Notice:** Lightwell is an independent, community-built application compatible with self-hosted Immich servers. It is not affiliated with, endorsed by, or sponsored by Immich or FUTO. "Immich" is a trademark of its respective owners.
+
+---
+
+## Features
+
+### Native Timeline & Navigation
+- **Universal iPhone & iPad Experience** — Three-tab iOS 26 Liquid Glass layout on iPhone (`Photos`, `Collections`, `Search`) and an adaptive sidebar (`TabSection`s + live albums) with hardware keyboard shortcuts on iPad.
+- **High-Performance Grid** — UIKit `UICollectionView` driven directly by Immich `/api/timeline/buckets` counts with on-demand columnar bucket loading, SQLite cold-start mirroring, pinch-to-zoom column density (`3/5/7` on iPhone, `5/7/9` on iPad), ThumbHash placeholders, long-press context menus, multi-select actions, and a right-edge month/year scrubber with haptics.
+
+### Full-Screen Viewer & Editing
+- **120fps UIKit Pager & Interactive Dismiss** — Smooth horizontal paging (`UIPageViewController`), progressive thumbnail-to-preview-to-original HDR zoom (`UIScrollView`), fluid swipe-down-to-dismiss over the underlying grid, filmstrip scrubber, and swipe-up EXIF inspector.
+- **Live Photos, Video & Slideshow** — Press-and-hold Live Photo playback, authenticated `AVPlayer` streaming, and timed Slideshow mode.
+- **Non-Destructive Editing & Metadata** — Crop/rotate/mirror via Immich asset edits (`/api/assets/{id}/edits`), adjust date/time and GPS location, 5-star ratings, OCR text extraction, tags, sharing, and Save Original to Apple Photos.
+
+### Search, Discovery & Collections
+- **Full-Parity Immich Search** — Smart (CLIP) context search, OCR text-in-image search, filename/caption search, Find Similar Photos, and live server-backed filter pickers (country/state/city, camera make/model/lens, date range, rating, motion photos, not-in-album, archived, people, albums, tags).
+- **Clustered Photo Map** — Background viewport-clustered MapKit explorer displaying preview tiles with photo counts for smooth global panning even with tens of thousands of geotagged photos.
+- **Collections & Utilities** — Animated Memories stories, Albums (`All` / `My` / `Shared` tabs, collaborator roles, activity comments & likes, offline album pinning), People management, Tags browser, Shared Links manager, Duplicate Finder, Large Files scanner, Photo Stacks, Locked Folder (PIN/password session elevation), Partner Photos toggle, Archive, and Trash.
+
+### Backup, Extensions & Multi-Server
+- **Automatic Camera Roll Backup** — PhotoKit library scanner with album selection, Wi-Fi-only guard, SHA-1 duplicate pre-check, animated progress ring, and `BGTaskScheduler` background refresh.
+- **iOS Share Extension & Home Screen Widgets** — Upload photos and videos directly from Apple Photos, Files, or Safari (`LightwellShareExtension`), and display Small/Medium/Large Featured Photo widgets (`LightwellWidgets`) via a shared App Group container.
+- **Multi-Server & Auto Local/External Switching** — Connect multiple Immich accounts using Email/Password, API Key, or OAuth 2.0 + PKCE (`ASWebAuthenticationSession`), automatically switch between LAN and external server URLs based on reachability, and protect the app with Face ID / Touch ID.
+
+---
+
+## Pure Swift 6, Zero Third-Party Dependencies
+
+Lightwell is built exclusively on Apple system frameworks (`SwiftUI`, `UIKit`, `ImageIO`, `AVFoundation`, `AVKit`, `MapKit`, `Photos`, `PhotosUI`, `AuthenticationServices`, `LocalAuthentication`, `WidgetKit`, `BackgroundTasks`, `CryptoKit`, `Security`, `Network`, `SQLite3`) with Swift 6 strict concurrency enabled.
+
+---
 
 ## Requirements
 
-- Xcode 26 or newer (Swift 6.2+)
-- iOS 26.0 / iPadOS 26.0 or newer
-- [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
-- A self-hosted Immich server (tested against Immich v3.x)
+- **Xcode 26** or newer (Swift 6.2+)
+- **iOS 26.0 / iPadOS 26.0** or newer
+- **[XcodeGen](https://github.com/yonaskolb/XcodeGen)** (`brew install xcodegen`)
+- A self-hosted **[Immich](https://immich.app/)** server (tested against Immich `v3.x`)
+
+---
 
 ## Building from Source
 
-1. Run unit tests for `LightwellKit`:
+1. **Clone the repository:**
+   ```bash
+   git clone <repository-url>
+   cd lightwell
+   ```
+
+2. **Run `LightwellKit` unit tests:**
    ```bash
    cd ios/LightwellKit
    swift test
    ```
-2. Generate the Xcode project and open it:
+
+3. **Generate the Xcode project and open it:**
    ```bash
    cd ios/App
    xcodegen generate
    open Lightwell.xcodeproj
    ```
-3. Optional: to sign for a physical device or TestFlight, create `ios/Config/Local.xcconfig` (git-ignored) with:
+
+4. **Optional — Configure local signing for a physical device or TestFlight:**
+   Create a git-ignored file at `ios/Config/Local.xcconfig`:
    ```xcconfig
-   DEVELOPMENT_TEAM = YOUR_TEAM_ID
+   DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
    LIGHTWELL_BUNDLE_ID = com.example.lightwell
    ```
+   `LIGHTWELL_APP_GROUP` automatically derives `group.$(LIGHTWELL_BUNDLE_ID)` for the App, Widgets, and Share Extension targets (and can be overridden in `Local.xcconfig` if needed).
 
-## Architecture
+---
 
-- `ios/LightwellKit` — Local Swift package containing:
-  - `LightwellCore`: Foundation-only, strictly `Sendable` Immich API client, models, columnar timeline index, and ThumbHash decoder.
-  - `LightwellApple`: Keychain credential store, multi-account manager, SQLite timeline mirror, ImageIO image pipeline, authenticated AVFoundation playback, PhotoKit backup & upload services, biometric lock, widget snapshot store, and haptics engine.
-- `ios/App` — Universal iPhone & iPad SwiftUI + UIKit application.
-- `ios/Widgets` — WidgetKit extension for Featured Photos Home Screen widgets.
-- `ios/ShareExtension` — iOS Share Sheet extension for uploading media from other apps.
+## Project Structure
 
-## License
+```text
+lightwell/
+├── ios/
+│   ├── Config/             # Base.xcconfig (git-ignored Local.xcconfig for signing overrides)
+│   ├── LightwellKit/       # Local Swift Package
+│   │   ├── Sources/
+│   │   │   ├── LightwellCore/   # Foundation-only, Sendable Immich API client, models, timeline index, ThumbHash
+│   │   │   └── LightwellApple/  # Keychain, multi-account store, SQLite cache, ImageIO pipeline, AVFoundation, PhotoKit backup, haptics
+│   │   └── Tests/
+│   │       └── LightwellCoreTests/
+│   ├── App/                # Universal iPhone & iPad SwiftUI + UIKit app + XcodeGen project.yml
+│   ├── Widgets/            # WidgetKit Home Screen Featured Photo extension
+│   └── ShareExtension/     # iOS Share Sheet upload extension
+├── CONTRIBUTING.md
+├── CODE_OF_CONDUCT.md
+├── SECURITY.md
+├── CHANGELOG.md
+├── LICENSE
+└── NOTICE
+```
 
-Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
+---
+
+## Privacy & Security
+
+- **Direct-to-server only:** Lightwell communicates exclusively with the self-hosted Immich server(s) you configure. It contains no analytics, crash-reporting SDKs, or third-party trackers.
+- **Credential storage:** Session tokens and API keys are stored in the Apple Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) scoped to your app's Keychain access group.
+- See [SECURITY.md](SECURITY.md) for vulnerability reporting guidelines.
+
+---
+
+## Contributing
+
+Contributions, bug reports, and feature ideas are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md) before opening an issue or pull request.
+
+---
+
+## License & Attribution
+
+Lightwell is licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full license terms and third-party attributions (including the MIT-licensed ThumbHash algorithm reference).
