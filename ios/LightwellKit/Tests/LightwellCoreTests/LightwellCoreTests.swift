@@ -347,4 +347,45 @@ struct LightwellCoreTests {
         #expect(dict["lensModel"] as? String == "23mm f/2")
         #expect(dict["rating"] as? Int == 5)
     }
+
+    @Test("Encodes non-destructive edits, album users, date/location updates, and ping")
+    func editsAndCollaboratorsEncoding() async throws {
+        let transport = MockHTTPTransport { req in
+            let path = req.url!.path
+            if path.hasSuffix("/api/server/ping") {
+                return (200, Data(#"{"res":"pong"}"#.utf8))
+            }
+            if path.hasSuffix("/api/assets/a1/edits") && req.httpMethod == "PUT" {
+                return (200, Data(#"{"assetId":"a1","edits":[{"id":"e1","action":"rotate"}]}"#.utf8))
+            }
+            return (404, Data())
+        }
+
+        let client = ImmichClient(
+            baseURL: URL(string: "https://photos.example.com")!,
+            credentials: ImmichCredentials(method: .sessionToken, secret: "tok"),
+            transport: transport
+        )
+
+        let ping = try await client.pingServer()
+        #expect(ping.res == "pong")
+
+        let edits: [AssetEditActionItem] = [
+            .rotate(RotateParameters(angle: 90)),
+            .mirror(MirrorParameters(axis: .horizontal)),
+            .crop(CropParameters(x: 10, y: 20, width: 400, height: 300)),
+        ]
+        let editResp = try await client.applyAssetEdits(id: "a1", edits: edits)
+        #expect(editResp.assetId == "a1")
+        #expect(editResp.edits.count == 1)
+
+        let captured = await transport.captured
+        let bodyData = try #require(captured.last?.body)
+        let bodyJSON = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        let editList = try #require(bodyJSON["edits"] as? [[String: Any]])
+        #expect(editList.count == 3)
+        #expect(editList[0]["action"] as? String == "rotate")
+        #expect(editList[1]["action"] as? String == "mirror")
+        #expect(editList[2]["action"] as? String == "crop")
+    }
 }

@@ -181,6 +181,10 @@ public actor ImmichClient {
         try await request("GET", path: "server/version", authenticated: false)
     }
 
+    public func pingServer() async throws -> ServerPingResponse {
+        try await request("GET", path: "server/ping", authenticated: false)
+    }
+
     public func fetchServerAbout() async throws -> ServerAbout {
         try await request("GET", path: "server/about")
     }
@@ -246,6 +250,10 @@ public actor ImmichClient {
 
     public func fetchCurrentUser() async throws -> UserProfile {
         try await request("GET", path: "users/me")
+    }
+
+    public func fetchUsers() async throws -> [UserProfile] {
+        try await request("GET", path: "users")
     }
 
     public func fetchAssetStatistics(
@@ -396,6 +404,32 @@ public actor ImmichClient {
 
     public func removeAssetsFromAlbum(albumID: String, assetIDs: [String]) async throws -> [BulkAssetActionResult] {
         try await request("DELETE", path: "albums/\(albumID)/assets", body: BulkIDsRequest(ids: assetIDs))
+    }
+
+    public func addUsersToAlbum(albumID: String, users: [AddAlbumUserItem]) async throws -> Album {
+        try await request("PUT", path: "albums/\(albumID)/users", body: AddAlbumUsersRequest(albumUsers: users))
+    }
+
+    public func updateAlbumUserRole(albumID: String, userID: String, role: AlbumUserRole) async throws {
+        try await requestVoid("PUT", path: "albums/\(albumID)/user/\(userID)", body: UpdateAlbumUserRoleRequest(role: role))
+    }
+
+    public func removeUserFromAlbum(albumID: String, userID: String) async throws {
+        try await requestVoid("DELETE", path: "albums/\(albumID)/user/\(userID)")
+    }
+
+    // MARK: - Non-Destructive Asset Edits
+
+    public func fetchAssetEdits(id: String) async throws -> AssetEditsResponse {
+        try await request("GET", path: "assets/\(id)/edits")
+    }
+
+    public func applyAssetEdits(id: String, edits: [AssetEditActionItem]) async throws -> AssetEditsResponse {
+        try await request("PUT", path: "assets/\(id)/edits", body: AssetEditsRequest(edits: edits))
+    }
+
+    public func removeAssetEdits(id: String) async throws {
+        try await requestVoid("DELETE", path: "assets/\(id)/edits")
     }
 
     // MARK: - Search, Explore, People, Memories, Map

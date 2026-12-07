@@ -14,6 +14,7 @@ public struct ServerAccount: Codable, Sendable, Identifiable, Hashable {
     public var serverURL: URL
     public var localServerURL: URL?
     public var preferLocalURL: Bool
+    public var autoSwitchLocalURL: Bool
     public var userID: String
     public var email: String
     public var displayName: String
@@ -27,6 +28,7 @@ public struct ServerAccount: Codable, Sendable, Identifiable, Hashable {
         serverURL: URL,
         localServerURL: URL? = nil,
         preferLocalURL: Bool = false,
+        autoSwitchLocalURL: Bool = true,
         userID: String,
         email: String,
         displayName: String,
@@ -39,6 +41,7 @@ public struct ServerAccount: Codable, Sendable, Identifiable, Hashable {
         self.serverURL = serverURL
         self.localServerURL = localServerURL
         self.preferLocalURL = preferLocalURL
+        self.autoSwitchLocalURL = autoSwitchLocalURL
         self.userID = userID
         self.email = email
         self.displayName = displayName
@@ -46,6 +49,22 @@ public struct ServerAccount: Codable, Sendable, Identifiable, Hashable {
         self.authMethod = authMethod
         self.serverVersion = serverVersion
         self.addedAt = addedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        serverURL = try c.decode(URL.self, forKey: .serverURL)
+        localServerURL = try c.decodeIfPresent(URL.self, forKey: .localServerURL)
+        preferLocalURL = try c.decodeIfPresent(Bool.self, forKey: .preferLocalURL) ?? false
+        autoSwitchLocalURL = try c.decodeIfPresent(Bool.self, forKey: .autoSwitchLocalURL) ?? true
+        userID = try c.decode(String.self, forKey: .userID)
+        email = try c.decode(String.self, forKey: .email)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        isAdmin = try c.decodeIfPresent(Bool.self, forKey: .isAdmin) ?? false
+        authMethod = try c.decodeIfPresent(AuthMethod.self, forKey: .authMethod) ?? .sessionToken
+        serverVersion = try c.decodeIfPresent(String.self, forKey: .serverVersion)
+        addedAt = try c.decodeIfPresent(Date.self, forKey: .addedAt) ?? Date()
     }
 
     /// Active endpoint URL respecting the user's local-network preference.

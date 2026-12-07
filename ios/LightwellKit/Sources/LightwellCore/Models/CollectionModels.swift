@@ -107,17 +107,26 @@ public struct UpdateAssetRequest: Codable, Sendable {
     public let description: String?
     public let visibility: AssetVisibility?
     public let rating: Int?
+    public let dateTimeOriginal: String?
+    public let latitude: Double?
+    public let longitude: Double?
 
     public init(
         isFavorite: Bool? = nil,
         description: String? = nil,
         visibility: AssetVisibility? = nil,
-        rating: Int? = nil
+        rating: Int? = nil,
+        dateTimeOriginal: String? = nil,
+        latitude: Double? = nil,
+        longitude: Double? = nil
     ) {
         self.isFavorite = isFavorite
         self.description = description
         self.visibility = visibility
         self.rating = rating
+        self.dateTimeOriginal = dateTimeOriginal
+        self.latitude = latitude
+        self.longitude = longitude
     }
 }
 
@@ -365,6 +374,133 @@ public struct PhotoStack: Codable, Sendable, Equatable, Hashable, Identifiable {
 public struct CreateStackRequest: Codable, Sendable {
     public let assetIds: [String]
     public init(assetIds: [String]) { self.assetIds = assetIds }
+}
+
+// MARK: - Album Collaborators
+
+public enum AlbumUserRole: String, Codable, Sendable, CaseIterable, Hashable {
+    case owner
+    case editor
+    case viewer
+}
+
+public struct AddAlbumUserItem: Codable, Sendable, Equatable {
+    public let userId: String
+    public let role: AlbumUserRole
+
+    public init(userId: String, role: AlbumUserRole = .editor) {
+        self.userId = userId
+        self.role = role
+    }
+}
+
+public struct AddAlbumUsersRequest: Codable, Sendable {
+    public let albumUsers: [AddAlbumUserItem]
+    public init(albumUsers: [AddAlbumUserItem]) {
+        self.albumUsers = albumUsers
+    }
+}
+
+public struct UpdateAlbumUserRoleRequest: Codable, Sendable {
+    public let role: AlbumUserRole
+    public init(role: AlbumUserRole) {
+        self.role = role
+    }
+}
+
+// MARK: - Non-Destructive Asset Edits (Crop, Rotate, Mirror)
+
+public enum MirrorAxis: String, Codable, Sendable, Equatable {
+    case horizontal
+    case vertical
+}
+
+public struct CropParameters: Codable, Sendable, Equatable {
+    public let x: Int
+    public let y: Int
+    public let width: Int
+    public let height: Int
+
+    public init(x: Int, y: Int, width: Int, height: Int) {
+        self.x = max(0, x)
+        self.y = max(0, y)
+        self.width = max(1, width)
+        self.height = max(1, height)
+    }
+}
+
+public struct RotateParameters: Codable, Sendable, Equatable {
+    public let angle: Int
+
+    public init(angle: Int) {
+        let normalized = ((angle % 360) + 360) % 360
+        self.angle = min(270, max(0, normalized))
+    }
+}
+
+public struct MirrorParameters: Codable, Sendable, Equatable {
+    public let axis: MirrorAxis
+    public init(axis: MirrorAxis) { self.axis = axis }
+}
+
+public enum AssetEditActionItem: Codable, Sendable, Equatable {
+    case rotate(RotateParameters)
+    case mirror(MirrorParameters)
+    case crop(CropParameters)
+
+    private enum CodingKeys: String, CodingKey {
+        case action
+        case parameters
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let action = try c.decode(String.self, forKey: .action)
+        switch action {
+        case "rotate":
+            self = .rotate(try c.decode(RotateParameters.self, forKey: .parameters))
+        case "mirror":
+            self = .mirror(try c.decode(MirrorParameters.self, forKey: .parameters))
+        case "crop":
+            self = .crop(try c.decode(CropParameters.self, forKey: .parameters))
+        default:
+            throw DecodingError.dataCorruptedError(forKey: .action, in: c, debugDescription: "Unknown edit action \(action)")
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .rotate(let p):
+            try c.encode("rotate", forKey: .action)
+            try c.encode(p, forKey: .parameters)
+        case .mirror(let p):
+            try c.encode("mirror", forKey: .action)
+            try c.encode(p, forKey: .parameters)
+        case .crop(let p):
+            try c.encode("crop", forKey: .action)
+            try c.encode(p, forKey: .parameters)
+        }
+    }
+}
+
+public struct AssetEditsRequest: Codable, Sendable, Equatable {
+    public let edits: [AssetEditActionItem]
+    public init(edits: [AssetEditActionItem]) { self.edits = edits }
+}
+
+public struct AssetEditRecord: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let action: String
+}
+
+public struct AssetEditsResponse: Codable, Sendable, Equatable {
+    public let assetId: String
+    public let edits: [AssetEditRecord]
+}
+
+public struct ServerPingResponse: Codable, Sendable, Equatable {
+    public let res: String
 }
 
 public struct SearchAssetPage: Codable, Sendable, Equatable {

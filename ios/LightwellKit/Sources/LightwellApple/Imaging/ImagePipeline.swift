@@ -196,6 +196,16 @@ public actor ImagePipeline {
         try? FileManager.default.removeItem(at: accountDir)
     }
 
+    public func invalidateAsset(_ assetID: String, accountID: UUID) {
+        memoryCache.cache.removeAllObjects()
+        let variants: [RequestKey.Variant] = [.thumbnail, .preview, .fullsize, .original]
+        for variant in variants {
+            let key = RequestKey(accountID: accountID, resourceID: assetID, variant: variant, maxPixelSize: 0)
+            let url = Self.diskURL(root: diskRootURL, key: key)
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
     // MARK: - Helpers
 
     private static func diskURL(root: URL, key: RequestKey) -> URL {
