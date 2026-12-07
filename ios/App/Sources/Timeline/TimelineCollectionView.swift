@@ -75,8 +75,10 @@ final class TimelineCollectionViewController: UIViewController,
         return steps[min(max(columnStepIndex, 0), steps.count - 1)]
     }
 
-    // Fast-scrub throttling
+    // Fast-scrub & pull-to-refresh state
     private var isFastScrubbing = false
+    private var isPullRefreshing = false
+    private var pendingReloadAfterRefresh = false
     private var lastScrubYear: Int?
     private let haptic = UIImpactFeedbackGenerator(style: .light)
     private var hideScrubberTask: Task<Void, Never>?
@@ -206,9 +208,37 @@ final class TimelineCollectionViewController: UIViewController,
         self.isSelecting = isSelecting
         self.selectedIDs = selectedIDs
 
-        if lastRevision != revision || selectionChanged {
+        let dataChanged = (lastRevision != revision)
+        if dataChanged {
             lastRevision = revision
-            collectionView.reloadData()
+            if isPullRefreshing || collectionView.refreshControl?.isRefreshing == true {
+                pendingReloadAfterRefresh = true
+            } else {
+                UIView.performWithoutAnimation {
+                    collectionView.reloadData()
+                }
+            }
+        } else if selectionChanged {
+            updateVisibleSelectionStates()
+        }
+    }
+
+    private func updateVisibleSelectionStates() {
+        let pixelSize = targetCellPixelSize()
+        for indexPath in collectionView.indexPathsForVisibleItems {
+            guard let cell = collectionView.cellForItem(at: indexPath) as? TimelinePhotoCell,
+                  let item = model.item(at: indexPath.section, item: indexPath.item)
+            else { continue }
+            cell.configure(
+                item: item,
+                accountID: accountID,
+                client: client,
+                imagePipeline: imagePipeline,
+                maxPixelSize: pixelSize,
+                thumbHashOnly: isFastScrubbing,
+                isSelecting: isSelecting,
+                isSelected: selectedIDs.contains(item.id)
+            )
         }
     }
 
@@ -234,9 +264,10 @@ final class TimelineCollectionViewController: UIViewController,
             section.interGroupSpacing = spacing
             section.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 0, bottom: 16, trailing: 0)
 
+            let headerHeight = ceil(UIFont.preferredFont(forTextStyle: .headline).lineHeight) + 20
             let headerSize = NSCollectionLayoutSize(
                 widthDimension: .fractionalWidth(1.0),
-                heightDimension: .estimated(42)
+                heightDimension: .absolute(headerHeight)
             )
             let header = NSCollectionLayoutBoundarySupplementaryItem(
                 layoutSize: headerSize,
@@ -251,9 +282,20 @@ final class TimelineCollectionViewController: UIViewController,
     // MARK: - Gestures & Refresh
 
     @objc private func handlePullToRefresh() {
-        Task {
-            await onRefresh()
-            collectionView.refreshControl?.endRefreshing()
+        isPullRefreshing = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.onRefresh()
+            self.isPullRefreshing = false
+            self.collectionView.refreshControl?.endRefreshing()
+            if self.pendingReloadAfterRefresh {
+                try? await Task.sleep(for: .milliseconds(320))
+                guard !Task.isCancelled, !self.isPullRefreshing else { return }
+                self.pendingReloadAfterRefresh = false
+                UIView.performWithoutAnimation {
+                    self.collectionView.reloadData()
+                }
+            }
         }
     }
 
@@ -337,7 +379,9 @@ final class TimelineCollectionViewController: UIViewController,
     // MARK: - UIScrollViewDelegate
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard !isFastScrubbing, !model.buckets.isEmpty else { return }
+        guard !isFastScrubbing, !isPullRefreshing, !model.buckets.isEmpty else { return }
+        // Ignore overscroll pull-down at the top so pull-to-refresh stays clean
+        guard scrollView.contentOffset.y > -scrollView.adjustedContentInset.top + 8 else { return }
         if scrollView.isTracking || scrollView.isDecelerating {
             let maxOffset = max(scrollView.contentSize.height - scrollView.bounds.height, 1)
             let progress = min(max(Double(scrollView.contentOffset.y / maxOffset), 0), 1)

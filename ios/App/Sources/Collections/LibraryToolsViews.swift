@@ -341,6 +341,9 @@ struct SharedLinksView: View {
                     Task { await revoke(link) }
                 }
             }
+            Button("Cancel", role: .cancel) {
+                linkToDelete = nil
+            }
         } message: {
             Text("Anyone with this link will no longer be able to view the shared items.")
         }

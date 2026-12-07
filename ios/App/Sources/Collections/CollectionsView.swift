@@ -377,9 +377,15 @@ struct CollectionsView: View {
 private struct MapPreviewBanner: View {
     let markers: [LightwellCore.MapMarker]
 
+    private var sampledMarkers: [LightwellCore.MapMarker] {
+        guard markers.count > 12 else { return markers }
+        let step = max(markers.count / 12, 1)
+        return stride(from: 0, to: markers.count, by: step).prefix(12).map { markers[$0] }
+    }
+
     var body: some View {
         Map(initialPosition: .automatic, interactionModes: []) {
-            ForEach(markers.prefix(25)) { marker in
+            ForEach(sampledMarkers) { marker in
                 Marker("", coordinate: CLLocationCoordinate2D(latitude: marker.lat, longitude: marker.lon))
                     .tint(Color.accentColor)
             }

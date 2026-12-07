@@ -147,6 +147,9 @@ struct AlbumsView: View {
                     Task { await delete(album: album) }
                 }
             }
+            Button("Cancel", role: .cancel) {
+                albumToDelete = nil
+            }
         } message: {
             Text("The photos inside will remain in your library.")
         }

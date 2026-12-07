@@ -54,6 +54,7 @@ struct AccountSettingsSheet: View {
                         appState.showToast("Image cache cleared")
                     }
                 }
+                Button("Cancel", role: .cancel) {}
             } message: {
                 Text("Thumbnails and previews will be re-downloaded on demand from your Immich server.")
             }
@@ -73,6 +74,9 @@ struct AccountSettingsSheet: View {
                             dismiss()
                         }
                     }
+                }
+                Button("Cancel", role: .cancel) {
+                    accountToRemove = nil
                 }
             }
         }

@@ -171,6 +171,7 @@ struct StackDetailSheet: View {
                         }
                     }
                 }
+                Button("Cancel", role: .cancel) {}
             }
         }
     }

@@ -36,27 +36,123 @@ struct TimelineScreen: View {
         _model = State(initialValue: TimelineModel(filter: filter))
     }
 
-    var body: some View {
-        ZStack(alignment: .bottom) {
-            contentView
+    private var selectionCountTitle: String {
+        model.selectedIDs.isEmpty ? "Select Items" : "\(model.selectedIDs.count) Selected"
+    }
 
-            if model.isSelecting {
-                selectionActionBar
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.large)
+    var body: some View {
+        contentView
+        .navigationTitle(model.isSelecting ? selectionCountTitle : title)
+        .navigationBarTitleDisplayMode(model.isSelecting ? .inline : .large)
+        .toolbar(model.isSelecting ? .hidden : .visible, for: .tabBar)
         .toolbar {
             if model.isSelecting {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text(model.selectedIDs.isEmpty ? "Select Items" : "\(model.selectedIDs.count) Selected")
-                        .font(.headline)
-                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Cancel") {
                         withAnimation(.snappy) { model.clearSelection() }
                     }
+                }
+
+                ToolbarItemGroup(placement: .bottomBar) {
+                    let ids = Array(model.selectedIDs)
+                    if filter == .trash {
+                        Button {
+                            Task {
+                                do {
+                                    try await model.restoreAssets(ids: ids)
+                                    model.clearSelection()
+                                    appState.notifyLibraryChanged()
+                                    appState.showToast("Restored \(ids.count) item\(ids.count == 1 ? "" : "s")")
+                                } catch {
+                                    appState.showToast(error.localizedDescription)
+                                }
+                            }
+                        } label: {
+                            Label("Restore", systemImage: "arrow.uturn.backward")
+                        }
+                        .disabled(ids.isEmpty)
+
+                        Spacer()
+                    } else {
+                        Button {
+                            Task {
+                                do {
+                                    try await model.setFavorite(true, for: ids)
+                                    model.clearSelection()
+                                    appState.showToast("Added to Favorites")
+                                } catch {
+                                    appState.showToast(error.localizedDescription)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "heart")
+                        }
+                        .disabled(ids.isEmpty)
+                        .accessibilityLabel("Favorite")
+
+                        Spacer()
+
+                        Button {
+                            showAddToAlbumSheet = true
+                        } label: {
+                            Image(systemName: "rectangle.stack.badge.plus")
+                        }
+                        .disabled(ids.isEmpty)
+                        .accessibilityLabel("Add to Album")
+
+                        if ids.count >= 2 {
+                            Spacer()
+
+                            Button {
+                                Task {
+                                    guard let client = appState.activeClient else { return }
+                                    do {
+                                        _ = try await client.createStack(assetIDs: ids)
+                                        Haptics.success()
+                                        model.clearSelection()
+                                        appState.notifyLibraryChanged()
+                                        appState.showToast("Stacked \(ids.count) photos", icon: "square.stack.fill")
+                                    } catch {
+                                        Haptics.error()
+                                        appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "square.stack.3d.up")
+                            }
+                            .accessibilityLabel("Stack Selected")
+                        }
+
+                        Spacer()
+
+                        Button {
+                            Task {
+                                do {
+                                    let target: AssetVisibility = (filter == .archive) ? .timeline : .archive
+                                    try await model.setVisibility(target, for: ids)
+                                    model.clearSelection()
+                                    appState.notifyLibraryChanged()
+                                    appState.showToast(target == .archive ? "Archived" : "Unarchived")
+                                } catch {
+                                    appState.showToast(error.localizedDescription)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: filter == .archive ? "tray.and.arrow.up" : "archivebox")
+                        }
+                        .disabled(ids.isEmpty)
+                        .accessibilityLabel(filter == .archive ? "Unarchive" : "Archive")
+
+                        Spacer()
+                    }
+
+                    Button(role: .destructive) {
+                        showDeleteConfirm = true
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .disabled(ids.isEmpty)
+                    .accessibilityLabel("Delete")
                 }
             } else {
                 if showsAccountButton {
@@ -142,6 +238,7 @@ struct TimelineScreen: View {
                     }
                 }
             }
+            Button("Cancel", role: .cancel) {}
         }
         .confirmationDialog(
             "Empty Trash?",
@@ -161,6 +258,7 @@ struct TimelineScreen: View {
                     }
                 }
             }
+            Button("Cancel", role: .cancel) {}
         } message: {
             Text("All items in Trash will be permanently deleted from your Immich server.")
         }
@@ -218,7 +316,7 @@ struct TimelineScreen: View {
                     },
                     onRefresh: {
                         await model.load(forceNetwork: true)
-                        await appState.refreshActiveAccountMetadata()
+                        Task { await appState.refreshActiveAccountMetadata() }
                     }
                 )
                 .ignoresSafeArea(edges: .bottom)
@@ -249,112 +347,6 @@ struct TimelineScreen: View {
             }
         }
         .accessibilityLabel("Account and Settings")
-    }
-
-    private var selectionActionBar: some View {
-        let ids = Array(model.selectedIDs)
-        return HStack(spacing: 22) {
-            if filter == .trash {
-                Button {
-                    Task {
-                        do {
-                            try await model.restoreAssets(ids: ids)
-                            model.clearSelection()
-                            appState.notifyLibraryChanged()
-                            appState.showToast("Restored \(ids.count) item\(ids.count == 1 ? "" : "s")")
-                        } catch {
-                            appState.showToast(error.localizedDescription)
-                        }
-                    }
-                } label: {
-                    Label("Restore", systemImage: "arrow.uturn.backward")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .disabled(ids.isEmpty)
-            } else {
-                Button {
-                    Task {
-                        do {
-                            try await model.setFavorite(true, for: ids)
-                            model.clearSelection()
-                            appState.showToast("Added to Favorites")
-                        } catch {
-                            appState.showToast(error.localizedDescription)
-                        }
-                    }
-                } label: {
-                    Image(systemName: "heart")
-                        .font(.title3)
-                }
-                .disabled(ids.isEmpty)
-                .accessibilityLabel("Favorite")
-
-                Button {
-                    showAddToAlbumSheet = true
-                } label: {
-                    Image(systemName: "rectangle.stack.badge.plus")
-                        .font(.title3)
-                }
-                .disabled(ids.isEmpty)
-                .accessibilityLabel("Add to Album")
-
-                if ids.count >= 2 {
-                    Button {
-                        Task {
-                            guard let client = appState.activeClient else { return }
-                            do {
-                                _ = try await client.createStack(assetIDs: ids)
-                                Haptics.success()
-                                model.clearSelection()
-                                appState.notifyLibraryChanged()
-                                appState.showToast("Stacked \(ids.count) photos", icon: "square.stack.fill")
-                            } catch {
-                                Haptics.error()
-                                appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "square.stack.3d.up")
-                            .font(.title3)
-                    }
-                    .accessibilityLabel("Stack Selected")
-                }
-
-                Button {
-                    Task {
-                        do {
-                            let target: AssetVisibility = (filter == .archive) ? .timeline : .archive
-                            try await model.setVisibility(target, for: ids)
-                            model.clearSelection()
-                            appState.notifyLibraryChanged()
-                            appState.showToast(target == .archive ? "Archived" : "Unarchived")
-                        } catch {
-                            appState.showToast(error.localizedDescription)
-                        }
-                    }
-                } label: {
-                    Image(systemName: filter == .archive ? "tray.and.arrow.up" : "archivebox")
-                        .font(.title3)
-                }
-                .disabled(ids.isEmpty)
-                .accessibilityLabel(filter == .archive ? "Unarchive" : "Archive")
-            }
-
-            Button(role: .destructive) {
-                showDeleteConfirm = true
-            } label: {
-                Image(systemName: "trash")
-                    .font(.title3)
-            }
-            .disabled(ids.isEmpty)
-            .accessibilityLabel("Delete")
-        }
-        .padding(.horizontal, 26)
-        .padding(.vertical, 14)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
-        .padding(.bottom, 18)
     }
 
     private func handleContextAction(item: TimelineItem, action: TimelineContextAction) {

@@ -4,9 +4,12 @@ import LightwellCore
 import SwiftUI
 import UIKit
 
-/// Edge-to-edge full-screen asset viewer with horizontal paging, progressive HDR zoom,
-/// Live Photo press-and-hold playback, authenticated AVPlayer video playback, filmstrip scrubber,
-/// iPad keyboard shortcuts, swipe-down dismiss, and EXIF/Map inspector sheet.
+/// Edge-to-edge full-screen asset viewer backed by native UIKit `UIPageViewController`:
+/// - 120fps horizontal paging with zero gesture competition against `UIScrollView` zoom
+/// - Fluid velocity-matched interactive swipe-down dismiss over a transparent cover backdrop
+/// - Swipe-up to open EXIF/Map/OCR inspector
+/// - Native iOS 26 Liquid Glass navigation bar and bottom toolbar
+/// - Live Photo press-and-hold playback, authenticated AVPlayer video playback, filmstrip, slideshow, and iPad shortcuts
 struct AssetViewerView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
@@ -16,6 +19,7 @@ struct AssetViewerView: View {
     @State private var currentIndex: Int
     @State private var items: [TimelineItem]
     @State private var chromeVisible = true
+    @State private var isInteractiveDragging = false
     @State private var detailCache: [String: Asset] = [:]
     @State private var showInspector = false
     @State private var showAddToAlbum = false
@@ -29,7 +33,6 @@ struct AssetViewerView: View {
     @State private var shareFileURL: URL?
     @State private var shareLinkURL: URL?
     @State private var isPreparingExport = false
-    @State private var dismissDragY: CGFloat = 0
     @State private var favoriteBounce = 0
 
     init(presentation: ViewerPresentation) {
@@ -48,98 +51,262 @@ struct AssetViewerView: View {
         return detailCache[id]
     }
 
+    private var shouldShowChrome: Bool {
+        chromeVisible && !isSlideshowActive && !isInteractiveDragging
+    }
+
     var body: some View {
-        ZStack {
-            Color.black
-                .opacity(max(0.25, 1.0 - Double(abs(dismissDragY)) / 420.0))
-                .ignoresSafeArea()
-
-            if !items.isEmpty {
-                TabView(selection: $currentIndex) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                        ViewerPageView(
-                            item: item,
-                            reloadNonce: imageReloadNonce,
-                            onSingleTap: {
-                                if isSlideshowActive {
-                                    stopSlideshow()
-                                } else {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        chromeVisible.toggle()
-                                    }
-                                }
-                            }
-                        )
-                        .tag(index)
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: .never))
-                .offset(y: dismissDragY)
-                .scaleEffect(max(0.86, 1.0 - abs(dismissDragY) / 1400.0))
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 24)
-                        .onChanged { value in
-                            guard abs(value.translation.height) > abs(value.translation.width) * 1.4 else { return }
-                            if value.translation.height > 0 {
-                                dismissDragY = value.translation.height
-                            }
-                        }
-                        .onEnded { value in
-                            if value.translation.height > 120 {
-                                Haptics.softImpact()
-                                dismiss()
-                            } else if value.translation.height < -90 && abs(value.translation.height) > abs(value.translation.width) * 1.4 {
-                                dismissDragY = 0
-                                Haptics.lightImpact()
-                                showInspector = true
+        NavigationStack {
+            ZStack {
+                if !items.isEmpty,
+                   let account = appState.activeAccount,
+                   let client = appState.activeClient
+                {
+                    AssetPagerView(
+                        items: items,
+                        currentIndex: $currentIndex,
+                        accountID: account.id,
+                        client: client,
+                        imagePipeline: appState.imagePipeline,
+                        reloadNonce: imageReloadNonce,
+                        onSingleTap: {
+                            if isSlideshowActive {
+                                stopSlideshow()
                             } else {
-                                withAnimation(.spring(duration: 0.28)) {
-                                    dismissDragY = 0
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    chromeVisible.toggle()
                                 }
                             }
+                        },
+                        onInteractiveDragChanged: { dragging in
+                            if isInteractiveDragging != dragging {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    isInteractiveDragging = dragging
+                                }
+                            }
+                        },
+                        onInteractiveDismissComplete: {
+                            var tx = Transaction()
+                            tx.disablesAnimations = true
+                            withTransaction(tx) {
+                                appState.activeViewer = nil
+                            }
+                        },
+                        onSwipeUpInspector: {
+                            Haptics.lightImpact()
+                            showInspector = true
                         }
-                )
-            }
-
-            if isSlideshowActive {
-                VStack {
-                    Spacer()
-                    slideshowControlPill
-                        .padding(.bottom, 22)
+                    )
+                    .ignoresSafeArea()
+                } else {
+                    Color.black.ignoresSafeArea()
                 }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else if chromeVisible {
-                VStack(spacing: 0) {
-                    topBar
-                    Spacer()
-                    if items.count > 1 {
-                        filmstripBar
-                            .padding(.bottom, 10)
+
+                if isSlideshowActive {
+                    VStack {
+                        Spacer()
+                        slideshowControlPill
+                            .padding(.bottom, 22)
                     }
-                    bottomBar
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                .transition(.opacity)
-            }
 
-            if isPreparingExport {
-                ProgressView("Downloading Original…")
-                    .padding(18)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                if isPreparingExport {
+                    ProgressView("Downloading Original…")
+                        .padding(18)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
             }
+            .background(Color.clear)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if shouldShowChrome && items.count > 1 {
+                    filmstripBar
+                        .padding(.bottom, 6)
+                        .transition(.opacity)
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackgroundVisibility(.hidden, for: .navigationBar, .bottomBar)
+            .toolbarVisibility(shouldShowChrome ? .visible : .hidden, for: .navigationBar, .bottomBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Haptics.softImpact()
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel("Close")
+                }
+
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 1) {
+                        if let title = formattedCaptureHeader {
+                            Text(title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                        }
+                        if let location = currentAsset?.exifInfo?.locationSummary ?? fallbackLocation {
+                            Text(location)
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.8))
+                                .lineLimit(1)
+                        }
+                    }
+                    .shadow(color: .black.opacity(0.45), radius: 4, y: 1)
+                }
+
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if let stack = currentAsset?.stack, stack.assetCount > 1 {
+                        Button {
+                            Haptics.selection()
+                            showStackSheet = true
+                        } label: {
+                            Label("\(stack.assetCount)", systemImage: "square.stack.fill")
+                        }
+                        .accessibilityLabel("Photo Stack (\(stack.assetCount))")
+                    }
+
+                    Menu {
+                        if currentItem?.isVideo != true {
+                            Button {
+                                Haptics.selection()
+                                showEditSheet = true
+                            } label: {
+                                Label("Edit (Crop & Rotate)", systemImage: "crop.rotate")
+                            }
+                        }
+
+                        if items.count > 1 {
+                            Button {
+                                startSlideshow()
+                            } label: {
+                                Label("Start Slideshow", systemImage: "play.rectangle.on.rectangle")
+                            }
+                        }
+
+                        Button {
+                            Haptics.selection()
+                            showSimilarSheet = true
+                        } label: {
+                            Label("Find Similar Photos", systemImage: "sparkles.rectangle.stack")
+                        }
+
+                        Button {
+                            showAddToAlbum = true
+                        } label: {
+                            Label("Add to Album", systemImage: "rectangle.stack.badge.plus")
+                        }
+
+                        Button {
+                            Task { await saveCurrentToPhotoLibrary() }
+                        } label: {
+                            Label("Save Original to Photos", systemImage: "square.and.arrow.down")
+                        }
+
+                        Button {
+                            Task { await createPublicShareLink() }
+                        } label: {
+                            Label("Create Share Link", systemImage: "link")
+                        }
+
+                        Divider()
+
+                        Button {
+                            Task { await toggleArchiveCurrent() }
+                        } label: {
+                            let isArchived = (currentAsset?.effectiveVisibility ?? currentItem?.visibility) == .archive
+                            Label(
+                                isArchived ? "Unarchive" : "Archive",
+                                systemImage: isArchived ? "tray.and.arrow.up" : "archivebox"
+                            )
+                        }
+
+                        Button {
+                            Task { await toggleLockedCurrent() }
+                        } label: {
+                            let isLocked = (currentAsset?.effectiveVisibility ?? currentItem?.visibility) == .locked
+                            Label(
+                                isLocked ? "Remove from Locked Folder" : "Move to Locked Folder",
+                                systemImage: isLocked ? "lock.open" : "lock"
+                            )
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .accessibilityLabel("More Actions")
+                }
+
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button {
+                        Haptics.softImpact()
+                        Task { await shareOriginalFile() }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("Share")
+
+                    Spacer()
+
+                    Button {
+                        Task { await toggleFavoriteCurrent() }
+                    } label: {
+                        let isFav = currentItem?.isFavorite ?? false
+                        Image(systemName: isFav ? "heart.fill" : "heart")
+                            .foregroundStyle(isFav ? .red : .primary)
+                            .symbolEffect(.bounce, value: favoriteBounce)
+                    }
+                    .accessibilityLabel("Favorite")
+
+                    Spacer()
+
+                    Button {
+                        Haptics.lightImpact()
+                        showInspector = true
+                    } label: {
+                        Image(systemName: "info.circle")
+                    }
+                    .accessibilityLabel("Info")
+
+                    Spacer()
+
+                    Button(role: .destructive) {
+                        Haptics.warning()
+                        showDeleteConfirm = true
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .accessibilityLabel("Delete")
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if shouldShowChrome && currentItem?.isLivePhoto == true {
+                    Label("LIVE", systemImage: "livephoto")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.leading, 16)
+                        .padding(.top, 8)
+                }
+            }
+            .containerBackground(.clear, for: .navigation)
         }
         .preferredColorScheme(.dark)
-        .statusBarHidden(!chromeVisible)
+        .statusBarHidden(!shouldShowChrome)
         .focusable()
         .onKeyPress(.leftArrow) {
             if currentIndex > 0 {
-                withAnimation(.snappy) { currentIndex -= 1 }
+                currentIndex -= 1
                 Haptics.selection()
             }
             return .handled
         }
         .onKeyPress(.rightArrow) {
             if currentIndex + 1 < items.count {
-                withAnimation(.snappy) { currentIndex += 1 }
+                currentIndex += 1
                 Haptics.selection()
             }
             return .handled
@@ -158,14 +325,13 @@ struct AssetViewerView: View {
         }
         .task(id: currentItem?.id) {
             await loadCurrentAssetDetails()
+            await prefetchAdjacentPreviews()
         }
         .task(id: "\(isSlideshowActive)-\(slideshowInterval)-\(currentIndex)") {
             guard isSlideshowActive, items.count > 1 else { return }
             try? await Task.sleep(for: .seconds(slideshowInterval))
             guard !Task.isCancelled, isSlideshowActive else { return }
-            withAnimation(.easeInOut(duration: 0.45)) {
-                currentIndex = (currentIndex + 1) % items.count
-            }
+            currentIndex = (currentIndex + 1) % items.count
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -234,147 +400,8 @@ struct AssetViewerView: View {
             Button("Move to Trash", role: .destructive) {
                 Task { await trashCurrentAsset() }
             }
+            Button("Cancel", role: .cancel) {}
         }
-    }
-
-    private var topBar: some View {
-        HStack(spacing: 12) {
-            Button {
-                Haptics.softImpact()
-                dismiss()
-            } label: {
-                Image(systemName: "chevron.down")
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 38, height: 38)
-                    .background(.ultraThinMaterial, in: Circle())
-            }
-            .accessibilityLabel("Close")
-
-            VStack(alignment: .leading, spacing: 2) {
-                if let title = formattedCaptureHeader {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                }
-                if let location = currentAsset?.exifInfo?.locationSummary ?? fallbackLocation {
-                    Text(location)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.78))
-                        .lineLimit(1)
-                }
-            }
-
-            Spacer()
-
-            if currentItem?.isLivePhoto == true {
-                Label("LIVE", systemImage: "livephoto")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(.ultraThinMaterial, in: Capsule())
-            }
-
-            if let stack = currentAsset?.stack, stack.assetCount > 1 {
-                Button {
-                    Haptics.selection()
-                    showStackSheet = true
-                } label: {
-                    Label("\(stack.assetCount)", systemImage: "square.stack.fill")
-                        .font(.caption2.bold().monospacedDigit())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(.ultraThinMaterial, in: Capsule())
-                }
-            }
-
-            Menu {
-                if currentItem?.isVideo != true {
-                    Button {
-                        Haptics.selection()
-                        showEditSheet = true
-                    } label: {
-                        Label("Edit (Crop & Rotate)", systemImage: "crop.rotate")
-                    }
-                }
-
-                if items.count > 1 {
-                    Button {
-                        startSlideshow()
-                    } label: {
-                        Label("Start Slideshow", systemImage: "play.rectangle.on.rectangle")
-                    }
-                }
-
-                Button {
-                    Haptics.selection()
-                    showSimilarSheet = true
-                } label: {
-                    Label("Find Similar Photos", systemImage: "sparkles.rectangle.stack")
-                }
-
-                Button {
-                    showAddToAlbum = true
-                } label: {
-                    Label("Add to Album", systemImage: "rectangle.stack.badge.plus")
-                }
-
-                Button {
-                    Task { await saveCurrentToPhotoLibrary() }
-                } label: {
-                    Label("Save Original to Photos", systemImage: "square.and.arrow.down")
-                }
-
-                Button {
-                    Task { await createPublicShareLink() }
-                } label: {
-                    Label("Create Share Link", systemImage: "link")
-                }
-
-                Divider()
-
-                Button {
-                    Task { await toggleArchiveCurrent() }
-                } label: {
-                    let isArchived = (currentAsset?.effectiveVisibility ?? currentItem?.visibility) == .archive
-                    Label(
-                        isArchived ? "Unarchive" : "Archive",
-                        systemImage: isArchived ? "tray.and.arrow.up" : "archivebox"
-                    )
-                }
-
-                Button {
-                    Task { await toggleLockedCurrent() }
-                } label: {
-                    let isLocked = (currentAsset?.effectiveVisibility ?? currentItem?.visibility) == .locked
-                    Label(
-                        isLocked ? "Remove from Locked Folder" : "Move to Locked Folder",
-                        systemImage: isLocked ? "lock.open" : "lock"
-                    )
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 38, height: 38)
-                    .background(.ultraThinMaterial, in: Circle())
-            }
-            .accessibilityLabel("More Actions")
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 12)
-        .background(
-            LinearGradient(
-                colors: [Color.black.opacity(0.65), Color.black.opacity(0.0)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea(edges: .top)
-        )
     }
 
     private var filmstripBar: some View {
@@ -386,9 +413,7 @@ struct AssetViewerView: View {
                             let isSelected = idx == currentIndex
                             Button {
                                 Haptics.selection()
-                                withAnimation(.snappy(duration: 0.24)) {
-                                    currentIndex = idx
-                                }
+                                currentIndex = idx
                             } label: {
                                 AsyncAssetImage(
                                     resourceID: item.id,
@@ -422,67 +447,7 @@ struct AssetViewerView: View {
                 }
             }
         }
-        .frame(height: 48)
-    }
-
-    private var bottomBar: some View {
-        HStack {
-            Button {
-                Haptics.softImpact()
-                Task { await shareOriginalFile() }
-            } label: {
-                Image(systemName: "square.and.arrow.up")
-                    .font(.title3)
-                    .frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Share")
-
-            Spacer()
-
-            Button {
-                Task { await toggleFavoriteCurrent() }
-            } label: {
-                let isFav = currentItem?.isFavorite ?? false
-                Image(systemName: isFav ? "heart.fill" : "heart")
-                    .font(.title3)
-                    .foregroundStyle(isFav ? .red : .white)
-                    .symbolEffect(.bounce, value: favoriteBounce)
-                    .frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Favorite")
-
-            Spacer()
-
-            Button {
-                Haptics.lightImpact()
-                showInspector = true
-            } label: {
-                Image(systemName: "info.circle")
-                    .font(.title3)
-                    .frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Info")
-
-            Spacer()
-
-            Button(role: .destructive) {
-                Haptics.warning()
-                showDeleteConfirm = true
-            } label: {
-                Image(systemName: "trash")
-                    .font(.title3)
-                    .foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Delete")
-        }
-        .foregroundStyle(.white)
-        .padding(.horizontal, 26)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
-        .padding(.horizontal, 28)
-        .padding(.bottom, 14)
+        .frame(height: 46)
     }
 
     private var formattedCaptureHeader: String? {
@@ -504,6 +469,28 @@ struct AssetViewerView: View {
         else { return }
         if let asset = try? await client.fetchAsset(id: item.id) {
             detailCache[item.id] = asset
+        }
+    }
+
+    private func prefetchAdjacentPreviews() async {
+        guard let account = appState.activeAccount,
+              let client = appState.activeClient
+        else { return }
+        var keys: [ImagePipeline.RequestKey] = []
+        for offset in [-1, 1, -2, 2] {
+            let idx = currentIndex + offset
+            guard items.indices.contains(idx), !items[idx].isVideo else { continue }
+            keys.append(
+                ImagePipeline.RequestKey(
+                    accountID: account.id,
+                    resourceID: items[idx].id,
+                    variant: .preview,
+                    maxPixelSize: 2400
+                )
+            )
+        }
+        if !keys.isEmpty {
+            await appState.imagePipeline.prefetch(keys: keys, client: client)
         }
     }
 
@@ -683,168 +670,435 @@ struct AssetViewerView: View {
     }
 }
 
-// MARK: - Single Page (Photo, Live Photo, or Video)
+// MARK: - Native UIKit Pager + Smooth Interactive Swipe-to-Dismiss
 
-private struct ViewerPageView: View {
-    @Environment(AppState.self) private var appState
+private protocol ViewerPageController: UIViewController {
+    var pageIndex: Int { get }
+    var itemID: String { get }
+    var isZoomedIn: Bool { get }
+    func reloadMedia()
+}
 
-    let item: TimelineItem
+private struct AssetPagerView: UIViewControllerRepresentable {
+    let items: [TimelineItem]
+    @Binding var currentIndex: Int
+    let accountID: UUID
+    let client: ImmichClient
+    let imagePipeline: ImagePipeline
     let reloadNonce: UUID
     let onSingleTap: () -> Void
+    let onInteractiveDragChanged: (Bool) -> Void
+    let onInteractiveDismissComplete: () -> Void
+    let onSwipeUpInspector: () -> Void
 
-    @State private var displayImage: UIImage?
-    @State private var hasLoadedOriginal = false
-    @State private var livePlayer: AVPlayer?
-    @State private var isPlayingLivePhoto = false
+    func makeUIViewController(context: Context) -> AssetPagerContainerViewController {
+        AssetPagerContainerViewController(
+            items: items,
+            initialIndex: currentIndex,
+            accountID: accountID,
+            client: client,
+            imagePipeline: imagePipeline,
+            reloadNonce: reloadNonce,
+            onIndexChanged: { newIndex in
+                if currentIndex != newIndex {
+                    currentIndex = newIndex
+                }
+            },
+            onSingleTap: onSingleTap,
+            onInteractiveDragChanged: onInteractiveDragChanged,
+            onInteractiveDismissComplete: onInteractiveDismissComplete,
+            onSwipeUpInspector: onSwipeUpInspector
+        )
+    }
 
-    var body: some View {
-        ZStack {
-            if item.isVideo {
-                AuthenticatedVideoPlayerView(item: item, onSingleTap: onSingleTap)
+    func updateUIViewController(_ uiViewController: AssetPagerContainerViewController, context: Context) {
+        uiViewController.sync(
+            items: items,
+            targetIndex: currentIndex,
+            reloadNonce: reloadNonce,
+            onIndexChanged: { newIndex in
+                if currentIndex != newIndex {
+                    currentIndex = newIndex
+                }
+            },
+            onSingleTap: onSingleTap,
+            onInteractiveDragChanged: onInteractiveDragChanged,
+            onInteractiveDismissComplete: onInteractiveDismissComplete,
+            onSwipeUpInspector: onSwipeUpInspector
+        )
+    }
+}
+
+@MainActor
+private final class AssetPagerContainerViewController: UIViewController,
+    UIPageViewControllerDataSource,
+    UIPageViewControllerDelegate,
+    UIGestureRecognizerDelegate
+{
+    private var items: [TimelineItem]
+    private var currentIndex: Int
+    private let accountID: UUID
+    private let client: ImmichClient
+    private let imagePipeline: ImagePipeline
+    private var lastReloadNonce: UUID
+
+    private var onIndexChanged: (Int) -> Void
+    private var onSingleTap: () -> Void
+    private var onInteractiveDragChanged: (Bool) -> Void
+    private var onInteractiveDismissComplete: () -> Void
+    private var onSwipeUpInspector: () -> Void
+
+    private let backdropView: UIView = {
+        let v = UIView()
+        v.backgroundColor = .black
+        v.translatesAutoresizingMaskIntoConstraints = false
+        return v
+    }()
+
+    private lazy var pageViewController: UIPageViewController = {
+        let pvc = UIPageViewController(
+            transitionStyle: .scroll,
+            navigationOrientation: .horizontal,
+            options: [.interPageSpacing: 20]
+        )
+        pvc.dataSource = self
+        pvc.delegate = self
+        pvc.view.backgroundColor = .clear
+        return pvc
+    }()
+
+    private lazy var verticalPanGesture: UIPanGestureRecognizer = {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleVerticalPan(_:)))
+        pan.delegate = self
+        pan.maximumNumberOfTouches = 1
+        return pan
+    }()
+
+    private var isDismissing = false
+
+    init(
+        items: [TimelineItem],
+        initialIndex: Int,
+        accountID: UUID,
+        client: ImmichClient,
+        imagePipeline: ImagePipeline,
+        reloadNonce: UUID,
+        onIndexChanged: @escaping (Int) -> Void,
+        onSingleTap: @escaping () -> Void,
+        onInteractiveDragChanged: @escaping (Bool) -> Void,
+        onInteractiveDismissComplete: @escaping () -> Void,
+        onSwipeUpInspector: @escaping () -> Void
+    ) {
+        self.items = items
+        self.currentIndex = min(max(initialIndex, 0), max(items.count - 1, 0))
+        self.accountID = accountID
+        self.client = client
+        self.imagePipeline = imagePipeline
+        self.lastReloadNonce = reloadNonce
+        self.onIndexChanged = onIndexChanged
+        self.onSingleTap = onSingleTap
+        self.onInteractiveDragChanged = onInteractiveDragChanged
+        self.onInteractiveDismissComplete = onInteractiveDismissComplete
+        self.onSwipeUpInspector = onSwipeUpInspector
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+
+        view.addSubview(backdropView)
+        NSLayoutConstraint.activate([
+            backdropView.topAnchor.constraint(equalTo: view.topAnchor),
+            backdropView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            backdropView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            backdropView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        ])
+
+        addChild(pageViewController)
+        pageViewController.view.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(pageViewController.view)
+        NSLayoutConstraint.activate([
+            pageViewController.view.topAnchor.constraint(equalTo: view.topAnchor),
+            pageViewController.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            pageViewController.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            pageViewController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        ])
+        pageViewController.didMove(toParent: self)
+
+        if let initialPage = makePage(at: currentIndex) {
+            pageViewController.setViewControllers([initialPage], direction: .forward, animated: false)
+        }
+
+        view.addGestureRecognizer(verticalPanGesture)
+    }
+
+    func sync(
+        items newItems: [TimelineItem],
+        targetIndex: Int,
+        reloadNonce: UUID,
+        onIndexChanged: @escaping (Int) -> Void,
+        onSingleTap: @escaping () -> Void,
+        onInteractiveDragChanged: @escaping (Bool) -> Void,
+        onInteractiveDismissComplete: @escaping () -> Void,
+        onSwipeUpInspector: @escaping () -> Void
+    ) {
+        self.onIndexChanged = onIndexChanged
+        self.onSingleTap = onSingleTap
+        self.onInteractiveDragChanged = onInteractiveDragChanged
+        self.onInteractiveDismissComplete = onInteractiveDismissComplete
+        self.onSwipeUpInspector = onSwipeUpInspector
+
+        let itemsChanged = (newItems.count != items.count)
+            || (items.indices.contains(currentIndex) && newItems.indices.contains(targetIndex)
+                && items[currentIndex].id != newItems[targetIndex].id)
+        let nonceChanged = (reloadNonce != lastReloadNonce)
+
+        self.items = newItems
+        self.lastReloadNonce = reloadNonce
+
+        let clampedTarget = min(max(targetIndex, 0), max(newItems.count - 1, 0))
+
+        if itemsChanged || clampedTarget != currentIndex {
+            let direction: UIPageViewController.NavigationDirection = clampedTarget >= currentIndex ? .forward : .reverse
+            let shouldAnimate = !itemsChanged && abs(clampedTarget - currentIndex) == 1
+            currentIndex = clampedTarget
+            if let page = makePage(at: clampedTarget) {
+                pageViewController.setViewControllers([page], direction: direction, animated: shouldAnimate)
+            }
+        } else if nonceChanged, let current = pageViewController.viewControllers?.first as? any ViewerPageController {
+            current.reloadMedia()
+        }
+    }
+
+    private func makePage(at index: Int) -> (any ViewerPageController)? {
+        guard items.indices.contains(index) else { return nil }
+        let item = items[index]
+        if item.isVideo {
+            return VideoPageViewController(
+                index: index,
+                item: item,
+                accountID: accountID,
+                client: client,
+                imagePipeline: imagePipeline,
+                onSingleTap: { [weak self] in self?.onSingleTap() }
+            )
+        } else {
+            return PhotoPageViewController(
+                index: index,
+                item: item,
+                accountID: accountID,
+                client: client,
+                imagePipeline: imagePipeline,
+                onSingleTap: { [weak self] in self?.onSingleTap() }
+            )
+        }
+    }
+
+    // MARK: - UIPageViewControllerDataSource
+
+    func pageViewController(
+        _ pageViewController: UIPageViewController,
+        viewControllerBefore viewController: UIViewController
+    ) -> UIViewController? {
+        guard let page = viewController as? any ViewerPageController else { return nil }
+        return makePage(at: page.pageIndex - 1)
+    }
+
+    func pageViewController(
+        _ pageViewController: UIPageViewController,
+        viewControllerAfter viewController: UIViewController
+    ) -> UIViewController? {
+        guard let page = viewController as? any ViewerPageController else { return nil }
+        return makePage(at: page.pageIndex + 1)
+    }
+
+    // MARK: - UIPageViewControllerDelegate
+
+    func pageViewController(
+        _ pageViewController: UIPageViewController,
+        didFinishAnimating finished: Bool,
+        previousViewControllers: [UIViewController],
+        transitionCompleted completed: Bool
+    ) {
+        guard completed, let current = pageViewController.viewControllers?.first as? any ViewerPageController else {
+            return
+        }
+        currentIndex = current.pageIndex
+        onIndexChanged(current.pageIndex)
+    }
+
+    // MARK: - UIGestureRecognizerDelegate & Interactive Vertical Dismiss
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === verticalPanGesture, !isDismissing else { return false }
+        if let current = pageViewController.viewControllers?.first as? any ViewerPageController, current.isZoomedIn {
+            return false
+        }
+        let velocity = verticalPanGesture.velocity(in: view)
+        // Require a clearly vertical gesture so horizontal paging is never interrupted
+        return abs(velocity.y) > abs(velocity.x) * 1.25
+    }
+
+    @objc private func handleVerticalPan(_ recognizer: UIPanGestureRecognizer) {
+        let translation = recognizer.translation(in: view)
+        let velocity = recognizer.velocity(in: view)
+
+        switch recognizer.state {
+        case .began:
+            if translation.y >= 0 || velocity.y >= 0 {
+                onInteractiveDragChanged(true)
+            }
+
+        case .changed:
+            if translation.y > 0 {
+                let progress = min(translation.y / 380.0, 1.0)
+                let scale = max(0.74, 1.0 - progress * 0.24)
+                let dx = translation.x * 0.35
+                pageViewController.view.transform = CGAffineTransform(translationX: dx, y: translation.y)
+                    .scaledBy(x: scale, y: scale)
+                backdropView.alpha = max(0.0, 1.0 - progress * 1.15)
+                onInteractiveDragChanged(true)
             } else {
-                ZoomablePhotoView(
-                    image: displayImage,
-                    onSingleTap: onSingleTap,
-                    onZoomPastThreshold: {
-                        guard !hasLoadedOriginal else { return }
-                        Task { await upgradeToOriginal() }
-                    }
-                )
-                .ignoresSafeArea()
+                // Gentle rubber-band resistance for upward pull (inspector)
+                let resistedY = max(-52, translation.y * 0.28)
+                pageViewController.view.transform = CGAffineTransform(translationX: 0, y: resistedY)
+                backdropView.alpha = 1.0
+            }
 
-                if isPlayingLivePhoto, let livePlayer {
-                    LivePhotoPlayerLayerView(player: livePlayer)
-                        .ignoresSafeArea()
-                        .transition(.opacity)
+        case .ended, .cancelled, .failed:
+            let shouldDismiss = recognizer.state == .ended
+                && (translation.y > 100 || (translation.y > 24 && velocity.y > 620))
+            let shouldOpenInspector = recognizer.state == .ended
+                && (translation.y < -70 || (translation.y < -20 && velocity.y < -620))
+
+            if shouldDismiss {
+                isDismissing = true
+                Haptics.softImpact()
+                let exitY = max(view.bounds.height * 0.72, translation.y + 220)
+                let exitX = translation.x * 0.45
+                UIView.animate(
+                    withDuration: 0.22,
+                    delay: 0,
+                    options: [.curveEaseOut, .beginFromCurrentState]
+                ) {
+                    self.pageViewController.view.transform = CGAffineTransform(translationX: exitX, y: exitY)
+                        .scaledBy(x: 0.68, y: 0.68)
+                    self.pageViewController.view.alpha = 0
+                    self.backdropView.alpha = 0
+                } completion: { _ in
+                    self.onInteractiveDismissComplete()
+                }
+            } else {
+                UIView.animate(
+                    withDuration: 0.34,
+                    delay: 0,
+                    usingSpringWithDamping: 0.86,
+                    initialSpringVelocity: 0.35,
+                    options: [.allowUserInteraction, .beginFromCurrentState]
+                ) {
+                    self.pageViewController.view.transform = .identity
+                    self.pageViewController.view.alpha = 1.0
+                    self.backdropView.alpha = 1.0
+                } completion: { _ in
+                    self.onInteractiveDragChanged(false)
+                    if shouldOpenInspector {
+                        self.onSwipeUpInspector()
+                    }
                 }
             }
-        }
-        .onLongPressGesture(minimumDuration: 0.35, pressing: { pressing in
-            guard item.livePhotoVideoId != nil else { return }
-            if pressing {
-                Task { await startLivePhotoPlayback() }
-            } else {
-                stopLivePhotoPlayback()
-            }
-        }, perform: {})
-        .task(id: "\(item.id)-\(reloadNonce.uuidString)") {
-            if !item.isVideo {
-                await loadProgressivePhoto()
-            }
-        }
-        .onDisappear {
-            stopLivePhotoPlayback()
-        }
-    }
 
-    private func loadProgressivePhoto() async {
-        guard let account = appState.activeAccount,
-              let client = appState.activeClient
-        else { return }
-
-        let thumbKey = ImagePipeline.RequestKey(accountID: account.id, resourceID: item.id, variant: .thumbnail, maxPixelSize: 400)
-        if let cached = appState.imagePipeline.cachedImage(for: thumbKey) {
-            displayImage = cached
-        } else if let thumbHashImg = appState.imagePipeline.thumbHashImage(for: item.thumbhash) {
-            displayImage = thumbHashImg
+        default:
+            break
         }
-
-        let previewKey = ImagePipeline.RequestKey(accountID: account.id, resourceID: item.id, variant: .preview, maxPixelSize: 2400)
-        if let preview = try? await appState.imagePipeline.image(for: previewKey, client: client),
-           !Task.isCancelled
-        {
-            displayImage = preview
-        }
-    }
-
-    private func upgradeToOriginal() async {
-        guard let account = appState.activeAccount,
-              let client = appState.activeClient
-        else { return }
-        hasLoadedOriginal = true
-        let origKey = ImagePipeline.RequestKey(accountID: account.id, resourceID: item.id, variant: .original, maxPixelSize: 0)
-        if let orig = try? await appState.imagePipeline.image(for: origKey, client: client),
-           !Task.isCancelled
-        {
-            displayImage = orig
-        }
-    }
-
-    private func startLivePhotoPlayback() async {
-        guard let videoID = item.livePhotoVideoId,
-              let client = appState.activeClient,
-              !isPlayingLivePhoto
-        else { return }
-        Haptics.lightImpact()
-        if let avAsset = try? await MediaPlaybackFactory.makeVideoAsset(assetID: videoID, client: client) {
-            let player = AVPlayer(playerItem: AVPlayerItem(asset: avAsset))
-            livePlayer = player
-            withAnimation(.easeIn(duration: 0.16)) {
-                isPlayingLivePhoto = true
-            }
-            player.play()
-        }
-    }
-
-    private func stopLivePhotoPlayback() {
-        guard isPlayingLivePhoto || livePlayer != nil else { return }
-        livePlayer?.pause()
-        withAnimation(.easeOut(duration: 0.2)) {
-            isPlayingLivePhoto = false
-        }
-        livePlayer = nil
     }
 }
 
-private struct LivePhotoPlayerLayerView: UIViewRepresentable {
-    let player: AVPlayer
+// MARK: - Single Photo / Live Photo Page (Pure UIKit UIScrollView)
 
-    func makeUIView(context: Context) -> PlayerLayerUIView {
-        let view = PlayerLayerUIView()
-        view.playerLayer.videoGravity = .resizeAspect
-        view.playerLayer.player = player
-        return view
+@MainActor
+private final class PhotoPageViewController: UIViewController, UIScrollViewDelegate, ViewerPageController {
+    let pageIndex: Int
+    let item: TimelineItem
+    var itemID: String { item.id }
+    var isZoomedIn: Bool { scrollView.zoomScale > 1.02 }
+
+    private let accountID: UUID
+    private let client: ImmichClient
+    private let imagePipeline: ImagePipeline
+    private let onSingleTap: () -> Void
+
+    private var hasLoadedOriginal = false
+    private var loadTask: Task<Void, Never>?
+    private var originalTask: Task<Void, Never>?
+    private var livePhotoTask: Task<Void, Never>?
+    private var livePlayer: AVPlayer?
+    private var livePlayerLayer: AVPlayerLayer?
+
+    private lazy var scrollView: UIScrollView = {
+        let sv = UIScrollView()
+        sv.delegate = self
+        sv.minimumZoomScale = 1.0
+        sv.maximumZoomScale = 5.0
+        sv.bouncesZoom = true
+        sv.alwaysBounceHorizontal = false
+        sv.alwaysBounceVertical = false
+        sv.showsHorizontalScrollIndicator = false
+        sv.showsVerticalScrollIndicator = false
+        sv.contentInsetAdjustmentBehavior = .never
+        sv.backgroundColor = .clear
+        // Disable UIScrollView panning at 1x zoom so UIPageViewController horizontal swipe
+        // and vertical swipe-to-dismiss work with zero gesture competition.
+        sv.panGestureRecognizer.isEnabled = false
+        sv.translatesAutoresizingMaskIntoConstraints = false
+        return sv
+    }()
+
+    private let imageView: UIImageView = {
+        let iv = UIImageView()
+        iv.contentMode = .scaleAspectFit
+        iv.preferredImageDynamicRange = .high
+        iv.isUserInteractionEnabled = true
+        iv.translatesAutoresizingMaskIntoConstraints = false
+        return iv
+    }()
+
+    init(
+        index: Int,
+        item: TimelineItem,
+        accountID: UUID,
+        client: ImmichClient,
+        imagePipeline: ImagePipeline,
+        onSingleTap: @escaping () -> Void
+    ) {
+        self.pageIndex = index
+        self.item = item
+        self.accountID = accountID
+        self.client = client
+        self.imagePipeline = imagePipeline
+        self.onSingleTap = onSingleTap
+        super.init(nibName: nil, bundle: nil)
     }
 
-    func updateUIView(_ uiView: PlayerLayerUIView, context: Context) {
-        uiView.playerLayer.player = player
-    }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
 
-    final class PlayerLayerUIView: UIView {
-        override class var layerClass: AnyClass { AVPlayerLayer.self }
-        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
-    }
-}
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
 
-// MARK: - Zoomable HDR Photo (UIScrollView)
-
-private struct ZoomablePhotoView: UIViewRepresentable {
-    let image: UIImage?
-    let onSingleTap: () -> Void
-    let onZoomPastThreshold: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onSingleTap: onSingleTap, onZoomPastThreshold: onZoomPastThreshold)
-    }
-
-    func makeUIView(context: Context) -> UIScrollView {
-        let scrollView = UIScrollView()
-        scrollView.delegate = context.coordinator
-        scrollView.minimumZoomScale = 1.0
-        scrollView.maximumZoomScale = 5.0
-        scrollView.bouncesZoom = true
-        scrollView.showsHorizontalScrollIndicator = false
-        scrollView.showsVerticalScrollIndicator = false
-        scrollView.backgroundColor = .clear
-
-        let imageView = UIImageView()
-        imageView.contentMode = .scaleAspectFit
-        imageView.preferredImageDynamicRange = .high
-        imageView.isUserInteractionEnabled = true
-        imageView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scrollView)
         scrollView.addSubview(imageView)
 
         NSLayoutConstraint.activate([
+            scrollView.topAnchor.constraint(equalTo: view.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
             imageView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
             imageView.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor),
             imageView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
@@ -853,138 +1107,325 @@ private struct ZoomablePhotoView: UIViewRepresentable {
             imageView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
         ])
 
-        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         scrollView.addGestureRecognizer(doubleTap)
 
-        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap))
+        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap))
         singleTap.numberOfTapsRequired = 1
         singleTap.require(toFail: doubleTap)
         scrollView.addGestureRecognizer(singleTap)
 
-        context.coordinator.scrollView = scrollView
-        context.coordinator.imageView = imageView
-        return scrollView
+        if item.livePhotoVideoId != nil {
+            let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLiveLongPress(_:)))
+            longPress.minimumPressDuration = 0.35
+            scrollView.addGestureRecognizer(longPress)
+        }
+
+        loadProgressivePhoto()
     }
 
-    func updateUIView(_ uiView: UIScrollView, context: Context) {
-        context.coordinator.imageView?.image = image
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        livePlayerLayer?.frame = view.bounds
     }
 
-    @MainActor
-    final class Coordinator: NSObject, UIScrollViewDelegate {
-        weak var scrollView: UIScrollView?
-        weak var imageView: UIImageView?
-        let onSingleTap: () -> Void
-        let onZoomPastThreshold: () -> Void
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        stopLivePhoto()
+        if scrollView.zoomScale > 1.01 {
+            scrollView.setZoomScale(1.0, animated: false)
+            scrollView.panGestureRecognizer.isEnabled = false
+        }
+    }
 
-        init(onSingleTap: @escaping () -> Void, onZoomPastThreshold: @escaping () -> Void) {
-            self.onSingleTap = onSingleTap
-            self.onZoomPastThreshold = onZoomPastThreshold
+    deinit {
+        loadTask?.cancel()
+        originalTask?.cancel()
+        livePhotoTask?.cancel()
+    }
+
+    func reloadMedia() {
+        hasLoadedOriginal = false
+        loadProgressivePhoto()
+    }
+
+    private func loadProgressivePhoto() {
+        loadTask?.cancel()
+
+        // 1. Instant paint from memory cache (preview -> thumb -> thumbhash)
+        let previewKey = ImagePipeline.RequestKey(accountID: accountID, resourceID: item.id, variant: .preview, maxPixelSize: 2400)
+        if let cachedPreview = imagePipeline.cachedImage(for: previewKey) {
+            imageView.image = cachedPreview
+            return
         }
 
-        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-            imageView
+        let thumbKey = ImagePipeline.RequestKey(accountID: accountID, resourceID: item.id, variant: .thumbnail, maxPixelSize: 400)
+        if let cachedThumb = imagePipeline.cachedImage(for: thumbKey) {
+            imageView.image = cachedThumb
+        } else if let thumbHashImg = imagePipeline.thumbHashImage(for: item.thumbhash) {
+            imageView.image = thumbHashImg
         }
 
-        func scrollViewDidZoom(_ scrollView: UIScrollView) {
-            if scrollView.zoomScale >= 1.6 {
-                onZoomPastThreshold()
-            }
+        // 2. Async upgrade to crisp 2400px preview
+        let pipeline = imagePipeline
+        let client = client
+        loadTask = Task { @MainActor [weak self] in
+            guard let preview = try? await pipeline.image(for: previewKey, client: client),
+                  !Task.isCancelled,
+                  let self
+            else { return }
+            self.imageView.image = preview
         }
+    }
 
-        @objc func handleSingleTap() {
-            onSingleTap()
+    private func upgradeToOriginalIfNeeded() {
+        guard !hasLoadedOriginal else { return }
+        hasLoadedOriginal = true
+        let origKey = ImagePipeline.RequestKey(accountID: accountID, resourceID: item.id, variant: .original, maxPixelSize: 0)
+        let pipeline = imagePipeline
+        let client = client
+        originalTask?.cancel()
+        originalTask = Task { @MainActor [weak self] in
+            guard let orig = try? await pipeline.image(for: origKey, client: client),
+                  !Task.isCancelled,
+                  let self
+            else { return }
+            self.imageView.image = orig
         }
+    }
 
-        @objc func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
-            guard let scrollView, let imageView else { return }
-            Haptics.softImpact()
-            if scrollView.zoomScale > 1.05 {
-                scrollView.setZoomScale(1.0, animated: true)
-            } else {
-                let point = recognizer.location(in: imageView)
-                let size = CGSize(
-                    width: scrollView.bounds.width / 2.5,
-                    height: scrollView.bounds.height / 2.5
-                )
-                let rect = CGRect(
-                    x: point.x - size.width / 2,
-                    y: point.y - size.height / 2,
-                    width: size.width,
-                    height: size.height
-                )
-                scrollView.zoom(to: rect, animated: true)
-            }
+    // MARK: - UIScrollViewDelegate
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        imageView
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        scrollView.panGestureRecognizer.isEnabled = scrollView.zoomScale > 1.01
+        if scrollView.zoomScale >= 1.6 {
+            upgradeToOriginalIfNeeded()
         }
+    }
+
+    // MARK: - Gestures
+
+    @objc private func handleSingleTap() {
+        onSingleTap()
+    }
+
+    @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        Haptics.softImpact()
+        if scrollView.zoomScale > 1.05 {
+            scrollView.setZoomScale(1.0, animated: true)
+            scrollView.panGestureRecognizer.isEnabled = false
+        } else {
+            let point = recognizer.location(in: imageView)
+            let size = CGSize(
+                width: scrollView.bounds.width / 2.6,
+                height: scrollView.bounds.height / 2.6
+            )
+            let rect = CGRect(
+                x: point.x - size.width / 2,
+                y: point.y - size.height / 2,
+                width: size.width,
+                height: size.height
+            )
+            scrollView.panGestureRecognizer.isEnabled = true
+            scrollView.zoom(to: rect, animated: true)
+        }
+    }
+
+    @objc private func handleLiveLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            startLivePhoto()
+        case .ended, .cancelled, .failed:
+            stopLivePhoto()
+        default:
+            break
+        }
+    }
+
+    private func startLivePhoto() {
+        guard let videoID = item.livePhotoVideoId, livePlayer == nil else { return }
+        Haptics.lightImpact()
+        let client = client
+        livePhotoTask?.cancel()
+        livePhotoTask = Task { @MainActor [weak self] in
+            guard let avAsset = try? await MediaPlaybackFactory.makeVideoAsset(assetID: videoID, client: client),
+                  !Task.isCancelled,
+                  let self
+            else { return }
+            let player = AVPlayer(playerItem: AVPlayerItem(asset: avAsset))
+            let layer = AVPlayerLayer(player: player)
+            layer.videoGravity = .resizeAspect
+            layer.frame = self.view.bounds
+            layer.opacity = 0
+            self.view.layer.addSublayer(layer)
+            self.livePlayer = player
+            self.livePlayerLayer = layer
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.16)
+            layer.opacity = 1
+            CATransaction.commit()
+            player.play()
+        }
+    }
+
+    private func stopLivePhoto() {
+        livePhotoTask?.cancel()
+        livePhotoTask = nil
+        livePlayer?.pause()
+        livePlayer = nil
+        livePlayerLayer?.removeFromSuperlayer()
+        livePlayerLayer = nil
     }
 }
 
-// MARK: - Authenticated Video Player
+// MARK: - Single Video Page (Pure UIKit AVPlayerViewController)
 
-private struct AuthenticatedVideoPlayerView: View {
-    @Environment(AppState.self) private var appState
-
+@MainActor
+private final class VideoPageViewController: UIViewController, ViewerPageController {
+    let pageIndex: Int
     let item: TimelineItem
-    let onSingleTap: () -> Void
+    var itemID: String { item.id }
+    var isZoomedIn: Bool { false }
 
-    @State private var player: AVPlayer?
-    @State private var isLoading = true
-    @State private var errorMessage: String?
+    private let accountID: UUID
+    private let client: ImmichClient
+    private let imagePipeline: ImagePipeline
+    private let onSingleTap: () -> Void
 
-    var body: some View {
-        ZStack {
-            if let player {
-                VideoPlayer(player: player)
-                    .ignoresSafeArea()
-            } else {
-                AsyncAssetImage(
-                    resourceID: item.id,
-                    variant: .preview,
-                    thumbhash: item.thumbhash,
-                    maxPixelSize: 1600,
-                    contentMode: .fit
-                )
-                .ignoresSafeArea()
+    private var playerController: AVPlayerViewController?
+    private var loadTask: Task<Void, Never>?
 
-                if isLoading {
-                    ProgressView()
-                        .tint(.white)
-                        .scaleEffect(1.2)
-                        .padding(18)
-                        .background(.ultraThinMaterial, in: Circle())
-                } else if let errorMessage {
-                    ContentUnavailableView("Video Unavailable", systemImage: "video.slash", description: Text(errorMessage))
-                }
+    private let posterImageView: UIImageView = {
+        let iv = UIImageView()
+        iv.contentMode = .scaleAspectFit
+        iv.translatesAutoresizingMaskIntoConstraints = false
+        return iv
+    }()
+
+    private let spinner: UIActivityIndicatorView = {
+        let sp = UIActivityIndicatorView(style: .large)
+        sp.color = .white
+        sp.translatesAutoresizingMaskIntoConstraints = false
+        return sp
+    }()
+
+    init(
+        index: Int,
+        item: TimelineItem,
+        accountID: UUID,
+        client: ImmichClient,
+        imagePipeline: ImagePipeline,
+        onSingleTap: @escaping () -> Void
+    ) {
+        self.pageIndex = index
+        self.item = item
+        self.accountID = accountID
+        self.client = client
+        self.imagePipeline = imagePipeline
+        self.onSingleTap = onSingleTap
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+
+        view.addSubview(posterImageView)
+        view.addSubview(spinner)
+        NSLayoutConstraint.activate([
+            posterImageView.topAnchor.constraint(equalTo: view.topAnchor),
+            posterImageView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            posterImageView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            posterImageView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+        ])
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        view.addGestureRecognizer(tap)
+
+        loadPoster()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        prepareAndPlay()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        playerController?.player?.pause()
+    }
+
+    deinit {
+        loadTask?.cancel()
+    }
+
+    func reloadMedia() {
+        loadPoster()
+        prepareAndPlay()
+    }
+
+    @objc private func handleTap() {
+        onSingleTap()
+    }
+
+    private func loadPoster() {
+        let previewKey = ImagePipeline.RequestKey(accountID: accountID, resourceID: item.id, variant: .preview, maxPixelSize: 1600)
+        if let cached = imagePipeline.cachedImage(for: previewKey) {
+            posterImageView.image = cached
+        } else if let thumbHashImg = imagePipeline.thumbHashImage(for: item.thumbhash) {
+            posterImageView.image = thumbHashImg
+        }
+        let pipeline = imagePipeline
+        let client = client
+        Task { @MainActor [weak self] in
+            if let img = try? await pipeline.image(for: previewKey, client: client) {
+                self?.posterImageView.image = img
             }
-        }
-        .onTapGesture { onSingleTap() }
-        .task(id: item.id) {
-            await preparePlayer()
-        }
-        .onDisappear {
-            player?.pause()
-            player = nil
         }
     }
 
-    private func preparePlayer() async {
-        guard let client = appState.activeClient else { return }
-        isLoading = true
-        errorMessage = nil
-        do {
-            let avAsset = try await MediaPlaybackFactory.makeVideoAsset(assetID: item.id, client: client)
-            let playerItem = AVPlayerItem(asset: avAsset)
-            let avPlayer = AVPlayer(playerItem: playerItem)
-            if !Task.isCancelled {
-                self.player = avPlayer
-                self.isLoading = false
-                avPlayer.play()
-            }
-        } catch {
-            if !Task.isCancelled {
-                self.errorMessage = error.localizedDescription
-                self.isLoading = false
+    private func prepareAndPlay() {
+        if let existing = playerController?.player {
+            existing.play()
+            return
+        }
+        spinner.startAnimating()
+        let client = client
+        let assetID = item.id
+        loadTask?.cancel()
+        loadTask = Task { @MainActor [weak self] in
+            do {
+                let avAsset = try await MediaPlaybackFactory.makeVideoAsset(assetID: assetID, client: client)
+                guard !Task.isCancelled, let self else { return }
+                let player = AVPlayer(playerItem: AVPlayerItem(asset: avAsset))
+                let pvc = AVPlayerViewController()
+                pvc.player = player
+                pvc.view.backgroundColor = .clear
+                pvc.view.translatesAutoresizingMaskIntoConstraints = false
+                self.addChild(pvc)
+                self.view.addSubview(pvc.view)
+                NSLayoutConstraint.activate([
+                    pvc.view.topAnchor.constraint(equalTo: self.view.topAnchor),
+                    pvc.view.bottomAnchor.constraint(equalTo: self.view.bottomAnchor),
+                    pvc.view.leadingAnchor.constraint(equalTo: self.view.leadingAnchor),
+                    pvc.view.trailingAnchor.constraint(equalTo: self.view.trailingAnchor),
+                ])
+                pvc.didMove(toParent: self)
+                self.playerController = pvc
+                self.spinner.stopAnimating()
+                player.play()
+            } catch {
+                self?.spinner.stopAnimating()
             }
         }
     }

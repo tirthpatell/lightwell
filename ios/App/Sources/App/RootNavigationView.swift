@@ -91,6 +91,7 @@ struct RootNavigationView: View {
         }
         .fullScreenCover(item: $state.activeViewer) { presentation in
             AssetViewerView(presentation: presentation)
+                .presentationBackground(.clear)
         }
         .sheet(isPresented: $state.isAccountSheetPresented) {
             AccountSettingsSheet()

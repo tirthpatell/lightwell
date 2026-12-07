@@ -86,18 +86,40 @@ final class TimelineModel {
 
         do {
             let freshBuckets = try await client.fetchTimeBuckets(filter: filter)
-            buckets = freshBuckets
-            layoutIndex = TimelineLayoutIndex(buckets: freshBuckets)
-            revision += 1
             await cache.saveBucketList(freshBuckets, accountID: accountID, filter: filter)
 
-            // Revalidate first 3 buckets eagerly so top of screen is always fresh
-            await withTaskGroup(of: Void.self) { group in
-                for summary in freshBuckets.prefix(3) {
+            // Fetch first 3 bucket payloads concurrently BEFORE mutating UI state so
+            // pull-to-refresh applies all changes in one atomic reload (or zero if unchanged).
+            let topBucketKeys = freshBuckets.prefix(3).map(\.timeBucket)
+            var fetchedPayloads: [String: TimeBucketPayload] = [:]
+            await withTaskGroup(of: (String, TimeBucketPayload?).self) { group in
+                for key in topBucketKeys {
                     group.addTask {
-                        await self.loadBucket(summary.timeBucket, forceRefresh: true)
+                        let payload = try? await client.fetchTimeBucket(timeBucket: key, filter: self.filter)
+                        return (key, payload)
                     }
                 }
+                for await (key, payload) in group {
+                    if let payload {
+                        fetchedPayloads[key] = payload
+                    }
+                }
+            }
+
+            var didChange = (buckets != freshBuckets)
+            if didChange {
+                buckets = freshBuckets
+                layoutIndex = TimelineLayoutIndex(buckets: freshBuckets)
+            }
+            for (key, payload) in fetchedPayloads {
+                if payloads[key] != payload {
+                    payloads[key] = payload
+                    didChange = true
+                }
+                await cache.saveBucketPayload(payload, timeBucket: key, accountID: accountID, filter: filter)
+            }
+            if didChange {
+                revision += 1
             }
         } catch {
             if buckets.isEmpty {
@@ -133,7 +155,8 @@ final class TimelineModel {
         defer { inFlightBuckets.remove(timeBucket) }
 
         if !forceRefresh,
-           let cached = await cache.loadBucketPayload(timeBucket: timeBucket, accountID: accountID, filter: filter)
+           let cached = await cache.loadBucketPayload(timeBucket: timeBucket, accountID: accountID, filter: filter),
+           payloads[timeBucket] != cached
         {
             payloads[timeBucket] = cached
             revision += 1
@@ -141,8 +164,10 @@ final class TimelineModel {
 
         do {
             let payload = try await client.fetchTimeBucket(timeBucket: timeBucket, filter: filter)
-            payloads[timeBucket] = payload
-            revision += 1
+            if payloads[timeBucket] != payload {
+                payloads[timeBucket] = payload
+                revision += 1
+            }
             await cache.saveBucketPayload(payload, timeBucket: timeBucket, accountID: accountID, filter: filter)
         } catch {
             // Retain cached payload if network revalidation fails
@@ -182,13 +207,11 @@ final class TimelineModel {
         } else {
             selectedIDs.insert(assetID)
         }
-        revision += 1
     }
 
     func clearSelection() {
         selectedIDs.removeAll()
         isSelecting = false
-        revision += 1
     }
 
     func setFavorite(_ isFavorite: Bool, for ids: [String]) async throws {

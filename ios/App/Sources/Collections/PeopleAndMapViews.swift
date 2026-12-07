@@ -58,17 +58,220 @@ struct PeopleGridView: View {
     }
 }
 
-// MARK: - Interactive Map Explorer
+// MARK: - Interactive Map Explorer (Viewport-Clustered for 100k+ Photos)
+
+private struct MapPhotoCluster: Identifiable, Equatable, Sendable {
+    let id: String
+    let latitude: Double
+    let longitude: Double
+    let representative: LightwellCore.MapMarker
+    let count: Int
+    let sampleMarkers: [LightwellCore.MapMarker]
+    let minLat: Double
+    let maxLat: Double
+    let minLon: Double
+    let maxLon: Double
+
+    var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+
+    var canZoomCloser: Bool {
+        count > 1 && max(maxLat - minLat, maxLon - minLon) > 0.0015
+    }
+
+    var zoomRegion: MKCoordinateRegion {
+        let center = CLLocationCoordinate2D(
+            latitude: (minLat + maxLat) / 2.0,
+            longitude: (minLon + maxLon) / 2.0
+        )
+        let latDelta = max((maxLat - minLat) * 1.45, 0.006)
+        let lonDelta = max((maxLon - minLon) * 1.45, 0.006)
+        return MKCoordinateRegion(
+            center: center,
+            span: MKCoordinateSpan(latitudeDelta: min(latDelta, 120), longitudeDelta: min(lonDelta, 140))
+        )
+    }
+
+    var formattedCount: String {
+        if count >= 10_000 {
+            return "\(count / 1000)K"
+        } else if count >= 1000 {
+            let k = Double(count) / 1000.0
+            return String(format: "%.1fK", k)
+        }
+        return "\(count)"
+    }
+
+    static func == (lhs: MapPhotoCluster, rhs: MapPhotoCluster) -> Bool {
+        lhs.id == rhs.id && lhs.count == rhs.count
+    }
+}
+
+private struct MapViewport: Sendable {
+    let centerLat: Double
+    let centerLon: Double
+    let latDelta: Double
+    let lonDelta: Double
+
+    init(region: MKCoordinateRegion) {
+        self.centerLat = region.center.latitude
+        self.centerLon = region.center.longitude
+        self.latDelta = region.span.latitudeDelta
+        self.lonDelta = region.span.longitudeDelta
+    }
+
+    init(centerLat: Double, centerLon: Double, latDelta: Double, lonDelta: Double) {
+        self.centerLat = centerLat
+        self.centerLon = centerLon
+        self.latDelta = latDelta
+        self.lonDelta = lonDelta
+    }
+
+    var region: MKCoordinateRegion {
+        MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon),
+            span: MKCoordinateSpan(latitudeDelta: latDelta, longitudeDelta: lonDelta)
+        )
+    }
+}
+
+private enum MapClusterEngine {
+    struct CellKey: Hashable {
+        let x: Int
+        let y: Int
+    }
+
+    struct Bucket {
+        var representative: LightwellCore.MapMarker
+        var count: Int
+        var sumLat: Double
+        var sumLon: Double
+        var minLat: Double
+        var maxLat: Double
+        var minLon: Double
+        var maxLon: Double
+        var samples: [LightwellCore.MapMarker]
+    }
+
+    static func initialViewport(for markers: [LightwellCore.MapMarker]) -> MapViewport {
+        guard let first = markers.first else {
+            return MapViewport(centerLat: 37.3346, centerLon: -122.0090, latDelta: 60, lonDelta: 60)
+        }
+        var minLat = first.lat
+        var maxLat = first.lat
+        var minLon = first.lon
+        var maxLon = first.lon
+        for marker in markers {
+            if marker.lat < minLat { minLat = marker.lat }
+            if marker.lat > maxLat { maxLat = marker.lat }
+            if marker.lon < minLon { minLon = marker.lon }
+            if marker.lon > maxLon { maxLon = marker.lon }
+        }
+        return MapViewport(
+            centerLat: (minLat + maxLat) / 2.0,
+            centerLon: (minLon + maxLon) / 2.0,
+            latDelta: min(max((maxLat - minLat) * 1.25, 0.05), 115.0),
+            lonDelta: min(max((maxLon - minLon) * 1.25, 0.05), 140.0)
+        )
+    }
+
+    static func cluster(
+        markers: [LightwellCore.MapMarker],
+        in viewport: MapViewport,
+        maxClusters: Int = 36
+    ) -> [MapPhotoCluster] {
+        guard !markers.isEmpty else { return [] }
+
+        let filterByBounds = viewport.latDelta < 110 && viewport.lonDelta < 240
+        let latMargin = viewport.latDelta * 0.65
+        let lonMargin = viewport.lonDelta * 0.65
+        let boundMinLat = viewport.centerLat - latMargin
+        let boundMaxLat = viewport.centerLat + latMargin
+        let boundMinLon = viewport.centerLon - lonMargin
+        let boundMaxLon = viewport.centerLon + lonMargin
+
+        let cellLat = max(viewport.latDelta / 6.5, 0.00025)
+        let cellLon = max(viewport.lonDelta / 4.8, 0.00025)
+
+        var buckets: [CellKey: Bucket] = [:]
+        buckets.reserveCapacity(64)
+
+        for marker in markers {
+            if filterByBounds {
+                if marker.lat < boundMinLat || marker.lat > boundMaxLat
+                    || marker.lon < boundMinLon || marker.lon > boundMaxLon
+                {
+                    continue
+                }
+            }
+
+            let key = CellKey(
+                x: Int(floor(marker.lon / cellLon)),
+                y: Int(floor(marker.lat / cellLat))
+            )
+
+            if var bucket = buckets[key] {
+                bucket.count += 1
+                bucket.sumLat += marker.lat
+                bucket.sumLon += marker.lon
+                if marker.lat < bucket.minLat { bucket.minLat = marker.lat }
+                if marker.lat > bucket.maxLat { bucket.maxLat = marker.lat }
+                if marker.lon < bucket.minLon { bucket.minLon = marker.lon }
+                if marker.lon > bucket.maxLon { bucket.maxLon = marker.lon }
+                if bucket.samples.count < 80 {
+                    bucket.samples.append(marker)
+                }
+                buckets[key] = bucket
+            } else {
+                buckets[key] = Bucket(
+                    representative: marker,
+                    count: 1,
+                    sumLat: marker.lat,
+                    sumLon: marker.lon,
+                    minLat: marker.lat,
+                    maxLat: marker.lat,
+                    minLon: marker.lon,
+                    maxLon: marker.lon,
+                    samples: [marker]
+                )
+            }
+        }
+
+        let sorted = buckets.values
+            .sorted { $0.count > $1.count }
+            .prefix(maxClusters)
+
+        return sorted.map { bucket in
+            MapPhotoCluster(
+                id: "\(bucket.representative.id)-\(bucket.count)",
+                latitude: bucket.sumLat / Double(bucket.count),
+                longitude: bucket.sumLon / Double(bucket.count),
+                representative: bucket.representative,
+                count: bucket.count,
+                sampleMarkers: bucket.samples,
+                minLat: bucket.minLat,
+                maxLat: bucket.maxLat,
+                minLon: bucket.minLon,
+                maxLon: bucket.maxLon
+            )
+        }
+    }
+}
 
 struct MapExploreView: View {
     @Environment(AppState.self) private var appState
 
     @State private var cameraPosition: MapCameraPosition = .automatic
-    @State private var selectedMarker: LightwellCore.MapMarker?
+    @State private var visibleRegion: MKCoordinateRegion?
+    @State private var clusters: [MapPhotoCluster] = []
+    @State private var selectedCluster: MapPhotoCluster?
+    @State private var isInitializing = true
+    @State private var clusterTask: Task<Void, Never>?
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            if appState.mapMarkers.isEmpty {
+            if appState.mapMarkers.isEmpty && !isInitializing {
                 ContentUnavailableView(
                     "No Geotagged Photos",
                     systemImage: "map",
@@ -76,32 +279,25 @@ struct MapExploreView: View {
                 )
             } else {
                 Map(position: $cameraPosition) {
-                    ForEach(appState.mapMarkers) { marker in
+                    ForEach(clusters) { cluster in
                         Annotation(
-                            marker.city ?? "",
-                            coordinate: CLLocationCoordinate2D(latitude: marker.lat, longitude: marker.lon)
+                            "",
+                            coordinate: cluster.coordinate,
+                            anchor: .center
                         ) {
                             Button {
-                                selectedMarker = marker
+                                handleClusterTap(cluster)
                             } label: {
-                                AsyncAssetImage(
-                                    resourceID: marker.id,
-                                    variant: .thumbnail,
-                                    thumbhash: nil,
-                                    maxPixelSize: 120
-                                )
-                                .environment(appState)
-                                .frame(width: 44, height: 44)
-                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .strokeBorder(.white, lineWidth: 2.5)
-                                )
-                                .shadow(color: .black.opacity(0.3), radius: 5, y: 2)
+                                MapClusterTileView(cluster: cluster)
+                                    .environment(appState)
                             }
                             .buttonStyle(.plain)
                         }
                     }
+                }
+                .onMapCameraChange(frequency: .onEnd) { context in
+                    visibleRegion = context.region
+                    scheduleClusterUpdate(for: context.region)
                 }
                 .mapControls {
                     MapCompass()
@@ -110,8 +306,8 @@ struct MapExploreView: View {
                 }
                 .ignoresSafeArea(edges: .bottom)
 
-                if let marker = selectedMarker {
-                    selectedMarkerCard(marker)
+                if let cluster = selectedCluster {
+                    selectedClusterCard(cluster)
                         .padding(.horizontal, 16)
                         .padding(.bottom, 20)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -124,62 +320,184 @@ struct MapExploreView: View {
             if appState.mapMarkers.isEmpty {
                 await appState.refreshActiveAccountMetadata()
             }
+            let markers = appState.mapMarkers
+            guard !markers.isEmpty else {
+                isInitializing = false
+                return
+            }
+            let (initialViewport, initialClusters) = await Task.detached(priority: .userInitiated) {
+                let viewport = MapClusterEngine.initialViewport(for: markers)
+                let computed = MapClusterEngine.cluster(markers: markers, in: viewport)
+                return (viewport, computed)
+            }.value
+
+            let region = initialViewport.region
+            visibleRegion = region
+            cameraPosition = .region(region)
+            clusters = initialClusters
+            isInitializing = false
+        }
+        .onDisappear {
+            clusterTask?.cancel()
         }
     }
 
-    private func selectedMarkerCard(_ marker: LightwellCore.MapMarker) -> some View {
-        HStack(spacing: 14) {
-            AsyncAssetImage(
-                resourceID: marker.id,
-                variant: .thumbnail,
-                thumbhash: nil,
-                maxPixelSize: 200
-            )
-            .frame(width: 60, height: 60)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    private func scheduleClusterUpdate(for region: MKCoordinateRegion) {
+        clusterTask?.cancel()
+        let markers = appState.mapMarkers
+        guard !markers.isEmpty else {
+            clusters = []
+            return
+        }
+        let viewport = MapViewport(region: region)
+        clusterTask = Task {
+            let computed = await Task.detached(priority: .userInitiated) {
+                MapClusterEngine.cluster(markers: markers, in: viewport)
+            }.value
+            guard !Task.isCancelled else { return }
+            clusters = computed
+        }
+    }
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(marker.city ?? marker.country ?? "Photo Location")
-                    .font(.headline)
-                    .lineLimit(1)
-                if let subtitle = [marker.state, marker.country].compactMap({ $0 }).filter({ !$0.isEmpty }).joined(separator: ", ").nilIfEmpty {
-                    Text(subtitle)
+    private func handleClusterTap(_ cluster: MapPhotoCluster) {
+        Haptics.selection()
+        let currentLatDelta = visibleRegion?.span.latitudeDelta ?? 10
+        if cluster.canZoomCloser && currentLatDelta > 0.03 {
+            let nextRegion = cluster.zoomRegion
+            withAnimation(.easeInOut(duration: 0.45)) {
+                cameraPosition = .region(nextRegion)
+                selectedCluster = cluster
+            }
+        } else {
+            withAnimation(.snappy) {
+                selectedCluster = cluster
+            }
+        }
+    }
+
+    private func selectedClusterCard(_ cluster: MapPhotoCluster) -> some View {
+        let marker = cluster.representative
+        return VStack(spacing: 12) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(marker.city ?? marker.country ?? "Photo Location")
+                        .font(.headline)
+                        .lineLimit(1)
+                    let locationSub = [marker.state, marker.country]
+                        .compactMap { $0 }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: ", ")
+                    let countText = cluster.count == 1 ? "1 photo" : "\(cluster.count.formatted()) photos"
+                    Text(locationSub.isEmpty ? countText : "\(locationSub) • \(countText)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-            }
 
-            Spacer()
+                Spacer()
 
-            Button("Open") {
-                let items = appState.mapMarkers.map {
-                    TimelineItem(
-                        id: $0.id,
-                        fileCreatedAt: "",
-                        isFavorite: false,
-                        isVideo: false,
-                        city: $0.city,
-                        country: $0.country
-                    )
+                if cluster.canZoomCloser {
+                    Button {
+                        Haptics.lightImpact()
+                        withAnimation(.easeInOut(duration: 0.45)) {
+                            cameraPosition = .region(cluster.zoomRegion)
+                        }
+                    } label: {
+                        Image(systemName: "plus.magnifyingglass")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel("Zoom In")
                 }
-                let idx = items.firstIndex(where: { $0.id == marker.id }) ?? 0
-                appState.activeViewer = ViewerPresentation(items: items, initialIndex: idx)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
 
-            Button {
-                withAnimation(.snappy) { selectedMarker = nil }
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.secondary)
-                    .font(.title3)
+                Button(cluster.count == 1 ? "Open" : "View") {
+                    openClusterViewer(cluster, startIndex: 0)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button {
+                    withAnimation(.snappy) { selectedCluster = nil }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .font(.title3)
+                }
+            }
+
+            if cluster.sampleMarkers.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(cluster.sampleMarkers.prefix(8).enumerated()), id: \.element.id) { idx, item in
+                            Button {
+                                openClusterViewer(cluster, startIndex: idx)
+                            } label: {
+                                AsyncAssetImage(
+                                    resourceID: item.id,
+                                    variant: .thumbnail,
+                                    thumbhash: nil,
+                                    maxPixelSize: 160
+                                )
+                                .frame(width: 52, height: 52)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
         }
         .padding(12)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .shadow(color: .black.opacity(0.18), radius: 14, y: 5)
+    }
+
+    private func openClusterViewer(_ cluster: MapPhotoCluster, startIndex: Int) {
+        let items = cluster.sampleMarkers.map {
+            TimelineItem(
+                id: $0.id,
+                fileCreatedAt: "",
+                isFavorite: false,
+                isVideo: false,
+                city: $0.city,
+                country: $0.country
+            )
+        }
+        let safeIndex = min(max(startIndex, 0), max(items.count - 1, 0))
+        appState.activeViewer = ViewerPresentation(items: items, initialIndex: safeIndex)
+    }
+}
+
+private struct MapClusterTileView: View {
+    let cluster: MapPhotoCluster
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            AsyncAssetImage(
+                resourceID: cluster.representative.id,
+                variant: .thumbnail,
+                thumbhash: nil,
+                maxPixelSize: 120
+            )
+            .frame(width: 48, height: 48)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(.white, lineWidth: 2.5)
+            )
+            .shadow(color: .black.opacity(0.32), radius: 5, y: 2)
+
+            if cluster.count > 1 {
+                Text(cluster.formattedCount)
+                    .font(.caption2.bold().monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor, in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white, lineWidth: 1.5))
+                    .offset(x: 8, y: -7)
+            }
+        }
     }
 }
 
