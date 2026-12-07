@@ -10,6 +10,8 @@ struct AccountSettingsSheet: View {
     @State private var showClearCacheConfirm = false
     @State private var accountToRemove: ServerAccount?
     @State private var hapticsEnabled = Haptics.isEnabled
+    @State private var showLocalURLEditor = false
+    @State private var localURLDraft = ""
 
     var body: some View {
         NavigationStack {
@@ -94,26 +96,77 @@ struct AccountSettingsSheet: View {
                     Text(account.email)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Text(account.activeServerURL.absoluteString)
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(appState.accountStore.resolvedUsingLocalEndpoint ? Color.green : Color.accentColor)
+                            .frame(width: 7, height: 7)
+                        Text(
+                            (appState.accountStore.resolvedActiveURL ?? account.activeServerURL).absoluteString
+                        )
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
+                    }
                 }
                 Spacer()
             }
             .padding(.vertical, 4)
 
             if account.localServerURL != nil {
-                Toggle("Prefer Local Network URL", isOn: Binding(
-                    get: { account.preferLocalURL },
+                Toggle("Auto-Switch Local Network", isOn: Binding(
+                    get: { account.autoSwitchLocalURL },
                     set: { next in
+                        Haptics.selection()
                         var updated = account
-                        updated.preferLocalURL = next
+                        updated.autoSwitchLocalURL = next
                         appState.accountStore.updateAccount(updated)
-                        appState.timelineReloadToken = UUID()
                         Task { await appState.refreshActiveAccountMetadata() }
                     }
                 ))
+
+                if !account.autoSwitchLocalURL {
+                    Toggle("Prefer Local Network URL", isOn: Binding(
+                        get: { account.preferLocalURL },
+                        set: { next in
+                            Haptics.selection()
+                            var updated = account
+                            updated.preferLocalURL = next
+                            appState.accountStore.updateAccount(updated)
+                            appState.timelineReloadToken = UUID()
+                            Task { await appState.refreshActiveAccountMetadata() }
+                        }
+                    ))
+                }
+            }
+
+            Button {
+                localURLDraft = account.localServerURL?.absoluteString ?? ""
+                showLocalURLEditor = true
+            } label: {
+                LabeledContent(
+                    "Local Network URL",
+                    value: account.localServerURL?.host() ?? "Not Set"
+                )
+            }
+            .alert("Local Network URL", isPresented: $showLocalURLEditor) {
+                TextField("http://192.168.1.10:2283", text: $localURLDraft)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                Button("Save") {
+                    var updated = account
+                    let trimmed = localURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty {
+                        updated.localServerURL = nil
+                    } else if let parsed = try? ServerURLNormalizer.normalize(trimmed) {
+                        updated.localServerURL = parsed
+                    }
+                    appState.accountStore.updateAccount(updated)
+                    Haptics.success()
+                    Task { await appState.refreshActiveAccountMetadata() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Lightwell automatically uses this address on your home Wi-Fi and falls back to your external URL away from home.")
             }
         }
     }

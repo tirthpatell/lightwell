@@ -9,11 +9,11 @@
 - **Pure Swift 6, Zero Third-Party Dependencies** — Built directly on Apple system frameworks (SwiftUI, UIKit, ImageIO, AVFoundation, MapKit, PhotosUI, PhotoKit, AuthenticationServices, LocalAuthentication, WidgetKit, BackgroundTasks, CryptoKit, Security, SQLite3).
 - **First-Class iPhone & iPad Support** — Three-tab Liquid Glass navigation on iPhone; adaptive sidebar (`TabSection`s + live albums) and hardware keyboard shortcuts on iPad.
 - **High-Performance Timeline** — `UICollectionView` grid driven by Immich `/timeline/buckets` counts with on-demand columnar bucket loading, SQLite cold-start mirroring, pinch-to-zoom column density, ThumbHash placeholders with smooth crossfades, long-press context menus, and a right-edge month/year scrubber with tactile haptics.
-- **Progressive HDR Viewer, Live Photos & Native Video** — Instant thumbnail-to-preview-to-original zoom pipeline, filmstrip scrubber, double-tap zoom, swipe-down dismiss, long-press Live Photo playback, authenticated `AVPlayer` video playback, EXIF + MapKit + Tags inspector sheet, sharing, and Save to Apple Photos.
-- **Automatic Camera Roll Backup** — PhotoKit library scanner with album selection, Wi-Fi-only guard, SHA-1 duplicate pre-check, animated progress ring, and background sync scheduling.
-- **Multi-Server, OAuth SSO & Privacy Lock** — Connect multiple self-hosted Immich accounts via Email/Password, API Key, or OAuth 2.0 + PKCE (`ASWebAuthenticationSession`), optional local LAN URL switching, and Face ID / Touch ID app lock.
+- **Progressive HDR Viewer, Non-Destructive Editing, Live Photos & Slideshow** — Instant thumbnail-to-preview-to-original zoom pipeline, filmstrip scrubber, double-tap zoom, swipe-down dismiss, long-press Live Photo playback, authenticated `AVPlayer` video playback, non-destructive Crop/Rotate/Mirror editing (`/api/assets/{id}/edits`), timed Slideshow mode, EXIF + MapKit + Date/Location editing + OCR + Tags inspector, sharing, and Save to Apple Photos.
+- **Automatic Camera Roll Backup & Share Sheet Extension** — PhotoKit library scanner with album selection, Wi-Fi-only guard, SHA-1 duplicate pre-check, animated progress ring, `BGTaskScheduler` refresh, plus a native iOS Share Extension (`LightwellShareExtension`) to upload directly from Apple Photos, Files, or Safari.
+- **Multi-Server, Auto Local ↔ External URL Switching, OAuth SSO & Privacy Lock** — Connect multiple self-hosted Immich accounts via Email/Password, API Key, or OAuth 2.0 + PKCE (`ASWebAuthenticationSession`), automatic LAN reachability switching with external fallback, and Face ID / Touch ID app lock.
 - **Full-Parity Search & Discovery** — Smart CLIP context search, OCR text-in-image search, Filename/Caption search, Find Similar Photos, and live server-backed filter pickers for Country/State/City, Camera Make/Model/Lens, Date Range, Star Rating, Motion/Live Photos, Not-in-Album, People, Albums, and Tags.
-- **Collections, Collaboration, Privacy & Widgets** — Animated Memories stories, Albums with activity/comments & likes, Shared Links manager, Duplicate Finder, Large Files scanner, Locked Folder (PIN/password session elevation), Photo Stacks, Tags browser, People management, interactive Photo Map, Partner Photos toggle, OCR text extraction in Info, and Small/Medium/Large Home Screen Photo Widgets.
+- **Collections, Collaboration, Offline Albums & Widgets** — Animated Memories stories, Albums (All/My/Shared tabs, collaborator roles, activity/comments & likes, Offline Pinning), Shared Links manager, Duplicate Finder, Large Files scanner, Locked Folder (PIN/password session elevation), Photo Stacks, Tags browser, People management, interactive Photo Map, Partner Photos toggle, and Small/Medium/Large Home Screen Photo Widgets.
 
 ## Requirements
 
@@ -47,6 +47,7 @@
   - `LightwellApple`: Keychain credential store, multi-account manager, SQLite timeline mirror, ImageIO image pipeline, authenticated AVFoundation playback, PhotoKit backup & upload services, biometric lock, widget snapshot store, and haptics engine.
 - `ios/App` — Universal iPhone & iPad SwiftUI + UIKit application.
 - `ios/Widgets` — WidgetKit extension for Featured Photos Home Screen widgets.
+- `ios/ShareExtension` — iOS Share Sheet extension for uploading media from other apps.
 
 ## License
 

@@ -391,6 +391,7 @@ struct LargeFilesScreen: View {
                             }
                             .padding(.vertical, 2)
                         }
+                        .buttonStyle(.plain)
                     }
                 }
             }

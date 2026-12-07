@@ -35,6 +35,7 @@ final class AppState {
     let backupService: PhotoLibraryBackupService
     let biometricLock: BiometricLockService
     let widgetStore: WidgetSnapshotStore
+    let offlineAlbums: OfflineAlbumStore
 
     // Server & library metadata for the active account
     var serverAbout: ServerAbout?
@@ -78,7 +79,8 @@ final class AppState {
         uploadService: PhotoUploadService = PhotoUploadService(),
         backupService: PhotoLibraryBackupService = PhotoLibraryBackupService(),
         biometricLock: BiometricLockService = BiometricLockService(),
-        widgetStore: WidgetSnapshotStore = WidgetSnapshotStore()
+        widgetStore: WidgetSnapshotStore = WidgetSnapshotStore(),
+        offlineAlbums: OfflineAlbumStore = OfflineAlbumStore()
     ) {
         self.accountStore = accountStore
         self.imagePipeline = imagePipeline
@@ -87,8 +89,10 @@ final class AppState {
         self.backupService = backupService
         self.biometricLock = biometricLock
         self.widgetStore = widgetStore
+        self.offlineAlbums = offlineAlbums
         self.showPartnerPhotos = UserDefaults.standard.bool(forKey: "lightwell.showPartnerPhotos.v1")
         self.backupService.bind(accountID: accountStore.activeAccount?.id)
+        self.offlineAlbums.bind(accountID: accountStore.activeAccount?.id)
     }
 
     var activeAccount: ServerAccount? {
@@ -131,6 +135,8 @@ final class AppState {
 
     func refreshActiveAccountMetadata() async {
         backupService.bind(accountID: activeAccount?.id)
+        offlineAlbums.bind(accountID: activeAccount?.id)
+        _ = await accountStore.resolveActiveEndpoint()
         guard let client = activeClient else {
             resetTransientMetadata()
             return

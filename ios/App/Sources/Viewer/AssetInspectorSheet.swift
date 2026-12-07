@@ -17,6 +17,7 @@ struct AssetInspectorSheet: View {
     @State private var hasInitializedDescription = false
     @State private var ocrBoxes: [AssetOCRBox] = []
     @State private var currentRating: Int = 0
+    @State private var showEditDateLocation = false
 
     var body: some View {
         NavigationStack {
@@ -45,8 +46,19 @@ struct AssetInspectorSheet: View {
             .navigationTitle("Info")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Adjust") {
+                        Haptics.selection()
+                        showEditDateLocation = true
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showEditDateLocation) {
+                EditDateLocationSheet(item: item, asset: asset) { updated in
+                    onAssetUpdated(updated)
                 }
             }
             .onAppear {

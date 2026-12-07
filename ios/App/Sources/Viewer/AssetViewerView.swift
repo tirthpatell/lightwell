@@ -22,6 +22,10 @@ struct AssetViewerView: View {
     @State private var showDeleteConfirm = false
     @State private var showSimilarSheet = false
     @State private var showStackSheet = false
+    @State private var showEditSheet = false
+    @State private var isSlideshowActive = false
+    @State private var slideshowInterval: TimeInterval = 4.0
+    @State private var imageReloadNonce = UUID()
     @State private var shareFileURL: URL?
     @State private var shareLinkURL: URL?
     @State private var isPreparingExport = false
@@ -55,9 +59,14 @@ struct AssetViewerView: View {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         ViewerPageView(
                             item: item,
+                            reloadNonce: imageReloadNonce,
                             onSingleTap: {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    chromeVisible.toggle()
+                                if isSlideshowActive {
+                                    stopSlideshow()
+                                } else {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        chromeVisible.toggle()
+                                    }
                                 }
                             }
                         )
@@ -92,7 +101,14 @@ struct AssetViewerView: View {
                 )
             }
 
-            if chromeVisible {
+            if isSlideshowActive {
+                VStack {
+                    Spacer()
+                    slideshowControlPill
+                        .padding(.bottom, 22)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if chromeVisible {
                 VStack(spacing: 0) {
                     topBar
                     Spacer()
@@ -142,6 +158,24 @@ struct AssetViewerView: View {
         }
         .task(id: currentItem?.id) {
             await loadCurrentAssetDetails()
+        }
+        .task(id: "\(isSlideshowActive)-\(slideshowInterval)-\(currentIndex)") {
+            guard isSlideshowActive, items.count > 1 else { return }
+            try? await Task.sleep(for: .seconds(slideshowInterval))
+            guard !Task.isCancelled, isSlideshowActive else { return }
+            withAnimation(.easeInOut(duration: 0.45)) {
+                currentIndex = (currentIndex + 1) % items.count
+            }
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        .sheet(isPresented: $showEditSheet) {
+            if let item = currentItem {
+                AssetEditSheet(item: item, asset: detailCache[item.id]) {
+                    imageReloadNonce = UUID()
+                }
+            }
         }
         .sheet(isPresented: $showInspector) {
             if let item = currentItem {
@@ -258,6 +292,23 @@ struct AssetViewerView: View {
             }
 
             Menu {
+                if currentItem?.isVideo != true {
+                    Button {
+                        Haptics.selection()
+                        showEditSheet = true
+                    } label: {
+                        Label("Edit (Crop & Rotate)", systemImage: "crop.rotate")
+                    }
+                }
+
+                if items.count > 1 {
+                    Button {
+                        startSlideshow()
+                    } label: {
+                        Label("Start Slideshow", systemImage: "play.rectangle.on.rectangle")
+                    }
+                }
+
                 Button {
                     Haptics.selection()
                     showSimilarSheet = true
@@ -570,6 +621,52 @@ struct AssetViewerView: View {
         }
     }
 
+    private var slideshowControlPill: some View {
+        HStack(spacing: 16) {
+            Menu {
+                Button("Fast (3s)") { slideshowInterval = 3.0 }
+                Button("Normal (4s)") { slideshowInterval = 4.0 }
+                Button("Relaxed (7s)") { slideshowInterval = 7.0 }
+            } label: {
+                Label("\(Int(slideshowInterval))s", systemImage: "timer")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+            }
+
+            Divider().frame(height: 16)
+
+            Button {
+                stopSlideshow()
+            } label: {
+                Label("Stop Slideshow", systemImage: "stop.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5))
+    }
+
+    private func startSlideshow() {
+        Haptics.lightImpact()
+        UIApplication.shared.isIdleTimerDisabled = true
+        withAnimation(.easeInOut(duration: 0.25)) {
+            isSlideshowActive = true
+            chromeVisible = false
+        }
+    }
+
+    private func stopSlideshow() {
+        Haptics.softImpact()
+        UIApplication.shared.isIdleTimerDisabled = false
+        withAnimation(.easeInOut(duration: 0.25)) {
+            isSlideshowActive = false
+            chromeVisible = true
+        }
+    }
+
     private func createPublicShareLink() async {
         guard let item = currentItem, let client = appState.activeClient else { return }
         do {
@@ -592,6 +689,7 @@ private struct ViewerPageView: View {
     @Environment(AppState.self) private var appState
 
     let item: TimelineItem
+    let reloadNonce: UUID
     let onSingleTap: () -> Void
 
     @State private var displayImage: UIImage?
@@ -629,7 +727,7 @@ private struct ViewerPageView: View {
                 stopLivePhotoPlayback()
             }
         }, perform: {})
-        .task(id: item.id) {
+        .task(id: "\(item.id)-\(reloadNonce.uuidString)") {
             if !item.isVideo {
                 await loadProgressivePhoto()
             }
