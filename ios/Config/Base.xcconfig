@@ -1,6 +1,9 @@
 // Shared build settings for Lightwell.
 // Put signing or machine-specific overrides in Local.xcconfig (git-ignored).
 DEVELOPMENT_TEAM =
+LIGHTWELL_BUNDLE_ID = app.lightwell.ios
+LIGHTWELL_APP_GROUP = group.$(LIGHTWELL_BUNDLE_ID)
+LIGHTWELL_DISPLAY_NAME = Lightwell
 MARKETING_VERSION = 1.0.0
 CURRENT_PROJECT_VERSION = 1
 

@@ -6,6 +6,8 @@
 	<array>
 		<string>app.lightwell.ios.backup</string>
 	</array>
+	<key>LightwellAppGroup</key>
+	<string>$(LIGHTWELL_APP_GROUP)</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

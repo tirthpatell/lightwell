@@ -35,9 +35,10 @@
    xcodegen generate
    open Lightwell.xcodeproj
    ```
-3. Optional: to sign for a physical device, create `ios/Config/Local.xcconfig` (git-ignored) with:
+3. Optional: to sign for a physical device or TestFlight, create `ios/Config/Local.xcconfig` (git-ignored) with:
    ```xcconfig
    DEVELOPMENT_TEAM = YOUR_TEAM_ID
+   LIGHTWELL_BUNDLE_ID = com.example.lightwell
    ```
 
 ## Architecture

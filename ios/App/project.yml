@@ -17,12 +17,10 @@ settings:
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     DEAD_CODE_STRIPPING: YES
     CODE_SIGN_STYLE: Automatic
-    LIGHTWELL_BUNDLE_ID: app.lightwell.ios
-    LIGHTWELL_DISPLAY_NAME: Lightwell
+    LIGHTWELL_BUNDLE_ID_SUFFIX: ""
   configs:
     Debug:
-      LIGHTWELL_BUNDLE_ID: app.lightwell.ios.dev
-      LIGHTWELL_DISPLAY_NAME: Lightwell
+      LIGHTWELL_BUNDLE_ID_SUFFIX: .dev
 packages:
   LightwellKit:
     path: ../LightwellKit
@@ -44,7 +42,7 @@ targets:
       base:
         PRODUCT_NAME: $(LIGHTWELL_DISPLAY_NAME)
         PRODUCT_MODULE_NAME: Lightwell
-        PRODUCT_BUNDLE_IDENTIFIER: $(LIGHTWELL_BUNDLE_ID)
+        PRODUCT_BUNDLE_IDENTIFIER: $(LIGHTWELL_BUNDLE_ID)$(LIGHTWELL_BUNDLE_ID_SUFFIX)
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_ENTITLEMENTS: Lightwell.entitlements
         GENERATE_INFOPLIST_FILE: YES
@@ -78,7 +76,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: LightwellWidgets
-        PRODUCT_BUNDLE_IDENTIFIER: $(LIGHTWELL_BUNDLE_ID).widgets
+        PRODUCT_BUNDLE_IDENTIFIER: $(LIGHTWELL_BUNDLE_ID)$(LIGHTWELL_BUNDLE_ID_SUFFIX).widgets
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_ENTITLEMENTS: ../Widgets/LightwellWidgets.entitlements
         GENERATE_INFOPLIST_FILE: YES
@@ -102,7 +100,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: LightwellShareExtension
-        PRODUCT_BUNDLE_IDENTIFIER: $(LIGHTWELL_BUNDLE_ID).share
+        PRODUCT_BUNDLE_IDENTIFIER: $(LIGHTWELL_BUNDLE_ID)$(LIGHTWELL_BUNDLE_ID_SUFFIX).share
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_ENTITLEMENTS: ../ShareExtension/LightwellShareExtension.entitlements
         GENERATE_INFOPLIST_FILE: YES

@@ -7,7 +7,15 @@ import WidgetKit
 /// Persists a small set of featured photo snapshots and preview images so the
 /// Lightwell WidgetKit extension renders instantly offline without network calls.
 public actor WidgetSnapshotStore {
-    public static let appGroupIdentifier = "group.app.lightwell.shared"
+    public static var appGroupIdentifier: String {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "LightwellAppGroup") as? String {
+            let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.contains("$(") {
+                return trimmed
+            }
+        }
+        return "group.app.lightwell.ios"
+    }
 
     private let rootDirectory: URL
     private let encoder = JSONEncoder()
