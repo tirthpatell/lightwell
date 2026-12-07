@@ -39,6 +39,7 @@ targets:
       - package: LightwellKit
         product: LightwellApple
       - target: LightwellWidgets
+      - target: LightwellShareExtension
     settings:
       base:
         PRODUCT_NAME: $(LIGHTWELL_DISPLAY_NAME)
@@ -82,6 +83,30 @@ targets:
         CODE_SIGN_ENTITLEMENTS: ../Widgets/LightwellWidgets.entitlements
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: ../Widgets/Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: $(LIGHTWELL_DISPLAY_NAME)
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+  LightwellShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ../ShareExtension/Sources
+        group: ShareExtension
+    dependencies:
+      - package: LightwellKit
+        product: LightwellCore
+      - package: LightwellKit
+        product: LightwellApple
+    settings:
+      base:
+        PRODUCT_NAME: LightwellShareExtension
+        PRODUCT_BUNDLE_IDENTIFIER: $(LIGHTWELL_BUNDLE_ID).share
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_ENTITLEMENTS: ../ShareExtension/LightwellShareExtension.entitlements
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: ../ShareExtension/Info.plist
         INFOPLIST_KEY_CFBundleDisplayName: $(LIGHTWELL_DISPLAY_NAME)
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         APPLICATION_EXTENSION_API_ONLY: YES
