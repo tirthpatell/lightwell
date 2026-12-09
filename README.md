@@ -12,6 +12,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/tirthpatell/lightwell/actions/workflows/ci.yml"><img src="https://github.com/tirthpatell/lightwell/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6">
   <img src="https://img.shields.io/badge/iOS%20%2F%20iPadOS-26.0%2B-007AFF?style=flat-square&logo=apple&logoColor=white" alt="iOS 26+">
   <img src="https://img.shields.io/badge/Dependencies-Zero-34C759?style=flat-square" alt="Zero Dependencies">
@@ -62,7 +63,11 @@ Lightwell is built exclusively on Apple system frameworks (`SwiftUI`, `UIKit`, `
 
 ---
 
-## Building from Source
+## Installing / Building from Source
+
+Pre-built **unsigned `.ipa` packages** and `SHA256SUMS.txt` are published on the [GitHub Releases](https://github.com/tirthpatell/lightwell/releases) page for every tagged version (ready to re-sign via AltStore, SideStore, Sideloadly, or LiveContainer).
+
+To build from source with Xcode:
 
 1. **Clone the repository:**
    ```bash

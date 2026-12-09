@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry-run version label (e.g. v1.0.0) — builds unsigned IPA artifact without publishing a GitHub Release"
+        required: false
+        default: "v0.0.0-dryrun"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build Unsigned IPA & Publish Release
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve Version Metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            PUBLISH="true"
+          else
+            TAG="${{ inputs.tag }}"
+            PUBLISH="false"
+          fi
+
+          # Strip leading 'v' and any '-prerelease' suffix for CFBundleShortVersionString
+          RAW_VERSION="${TAG#v}"
+          SHORT_VERSION="${RAW_VERSION%%-*}"
+          if [[ ! "$SHORT_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            SHORT_VERSION="1.0.0"
+          fi
+
+          if [[ "$TAG" == *"-"* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "short_version=$SHORT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=$TAG short_version=$SHORT_VERSION prerelease=$PRERELEASE publish=$PUBLISH"
+
+      - name: Select Xcode 26+
+        run: |
+          set -euo pipefail
+          XCODE_APP=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE_APP" ]; then
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Run LightwellKit Unit Tests
+        working-directory: ios/LightwellKit
+        run: swift test
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        working-directory: ios/App
+        run: xcodegen generate
+
+      - name: Build Unsigned Release iOS App
+        working-directory: ios/App
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project Lightwell.xcodeproj \
+            -scheme Lightwell \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="${{ steps.meta.outputs.short_version }}" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            build
+
+          APP_DIR="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Lightwell.app"
+          test -f "$APP_DIR/Lightwell"
+          test -d "$APP_DIR/PlugIns/LightwellWidgets.appex"
+          test -d "$APP_DIR/PlugIns/LightwellShareExtension.appex"
+
+      - name: Package Unsigned IPA & Checksums
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          IPA_NAME="Lightwell-${TAG}-unsigned.ipa"
+          APP_DIR="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Lightwell.app"
+
+          mkdir -p "$RUNNER_TEMP/dist/Payload" "$RUNNER_TEMP/out"
+          cp -R "$APP_DIR" "$RUNNER_TEMP/dist/Payload/Lightwell.app"
+
+          (cd "$RUNNER_TEMP/dist" && zip -qr "$RUNNER_TEMP/out/$IPA_NAME" Payload)
+          (cd "$RUNNER_TEMP/out" && shasum -a 256 "$IPA_NAME" > SHA256SUMS.txt)
+          cat "$RUNNER_TEMP/out/SHA256SUMS.txt"
+
+          echo "ipa_name=$IPA_NAME" >> "$GITHUB_ENV"
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lightwell-${{ steps.meta.outputs.tag }}-unsigned
+          path: |
+            ${{ runner.temp }}/out/${{ env.ipa_name }}
+            ${{ runner.temp }}/out/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          PRERELEASE_FLAG=""
+          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          cat <<EOF > "$NOTES_FILE"
+          ### Unsigned IPA (Sideloading)
+          Attachable to **AltStore**, **SideStore**, **Sideloadly**, or **LiveContainer** (re-sign with your own Apple ID / certificate).
+
+          Verify integrity with \`SHA256SUMS.txt\`:
+          \`\`\`bash
+          shasum -a 256 -c SHA256SUMS.txt
+          \`\`\`
+
+          ---
+          EOF
+
+          gh release create "$TAG" \
+            "$RUNNER_TEMP/out/${{ env.ipa_name }}" \
+            "$RUNNER_TEMP/out/SHA256SUMS.txt" \
+            --title "Lightwell ${TAG}" \
+            --notes-file "$NOTES_FILE" \
+            --generate-notes \
+            $PRERELEASE_FLAG

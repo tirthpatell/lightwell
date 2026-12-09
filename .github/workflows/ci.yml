@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Test & Build (iOS Simulator)
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26+
+        run: |
+          set -euo pipefail
+          XCODE_APP=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE_APP" ]; then
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Run LightwellKit Unit Tests
+        working-directory: ios/LightwellKit
+        run: swift test
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        working-directory: ios/App
+        run: xcodegen generate
+
+      - name: Build Lightwell + Extensions (iOS Simulator)
+        working-directory: ios/App
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project Lightwell.xcodeproj \
+            -scheme Lightwell \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+          APP_DIR="$RUNNER_TEMP/DerivedData/Build/Products/Debug-iphonesimulator/Lightwell.app"
+          test -f "$APP_DIR/Lightwell"
+          test -d "$APP_DIR/PlugIns/LightwellWidgets.appex"
+          test -d "$APP_DIR/PlugIns/LightwellShareExtension.appex"
+          echo "Verified Lightwell.app, LightwellWidgets.appex, and LightwellShareExtension.appex"
