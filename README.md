@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="ios/App/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-Dark.png">
-    <img src="ios/App/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png" alt="Lightwell App Icon" width="112" height="112" style="border-radius: 24px;">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/icon-dark.png">
+    <img src="docs/assets/icon-light.png" alt="Lightwell App Icon" width="120" height="120">
   </picture>
 </p>
 
@@ -66,7 +66,7 @@ Lightwell is built exclusively on Apple system frameworks (`SwiftUI`, `UIKit`, `
 
 1. **Clone the repository:**
    ```bash
-   git clone <repository-url>
+   git clone https://github.com/tirthpatell/lightwell.git
    cd lightwell
    ```
 
