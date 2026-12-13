@@ -7,14 +7,25 @@ import WidgetKit
 /// Persists a small set of featured photo snapshots and preview images so the
 /// Lightwell WidgetKit extension renders instantly offline without network calls.
 public actor WidgetSnapshotStore {
-    public static var appGroupIdentifier: String {
+    /// Returns the configured App Group identifier from `Info.plist` (`LightwellAppGroup`),
+    /// or `nil` when not present (for example, in unit test bundles).
+    public static var configuredAppGroupIdentifier: String? {
         if let configured = Bundle.main.object(forInfoDictionaryKey: "LightwellAppGroup") as? String {
             let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty, !trimmed.contains("$(") {
                 return trimmed
             }
         }
-        return "group.app.lightwell.ios"
+        return nil
+    }
+
+    public static var appGroupIdentifier: String {
+        configuredAppGroupIdentifier ?? "group.app.lightwell.ios"
+    }
+
+    /// Returns the shared App Group container directory when the App Group entitlement is active.
+    public static func sharedGroupContainerURL() -> URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupIdentifier)
     }
 
     private let rootDirectory: URL

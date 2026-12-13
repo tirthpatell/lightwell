@@ -14,10 +14,16 @@ public final class AccountStore {
 
     private let defaults: UserDefaults
     private let sharedDefaults: UserDefaults?
+    private let sharedStateFileURL: URL?
     private let keychain: KeychainStore
     private let accountsKey = "lightwell.accounts.v1"
     private let activeAccountKey = "lightwell.activeAccountID.v1"
     private let pathMonitor = NWPathMonitor()
+
+    private struct SharedAccountsState: Codable {
+        let accounts: [ServerAccount]
+        let activeAccountID: UUID?
+    }
 
     public init(
         defaults: UserDefaults = .standard,
@@ -25,6 +31,8 @@ public final class AccountStore {
     ) {
         self.defaults = defaults
         self.sharedDefaults = UserDefaults(suiteName: WidgetSnapshotStore.appGroupIdentifier)
+        self.sharedStateFileURL = WidgetSnapshotStore.sharedGroupContainerURL()?
+            .appending(path: "accounts-state.json")
         self.keychain = keychain
         loadFromDisk()
 
@@ -59,6 +67,14 @@ public final class AccountStore {
     public func activeClient() -> ImmichClient? {
         guard let account = activeAccount else { return nil }
         return client(for: account, overrideURL: resolvedActiveURL)
+    }
+
+    public func hasStoredCredential(for account: ServerAccount) -> Bool {
+        keychain.readSecret(for: account.id) != nil
+    }
+
+    public func reloadFromSharedStorage() {
+        loadFromDisk()
     }
 
     public func client(for account: ServerAccount, overrideURL: URL? = nil) -> ImmichClient? {
@@ -154,29 +170,78 @@ public final class AccountStore {
     }
 
     private func loadFromDisk() {
-        let source = defaults.data(forKey: accountsKey) ?? sharedDefaults?.data(forKey: accountsKey)
-        if let data = source,
-           let decoded = try? JSONDecoder().decode([ServerAccount].self, from: data)
+        var loadedFromSharedFile = false
+        var loadedAccounts: [ServerAccount] = []
+        var loadedActiveID: UUID?
+
+        // 1. Prefer the atomic App Group container file (immune to cross-process UserDefaults caching).
+        if let fileURL = sharedStateFileURL,
+           let fileData = try? Data(contentsOf: fileURL),
+           let state = try? JSONDecoder().decode(SharedAccountsState.self, from: fileData),
+           !state.accounts.isEmpty
         {
-            self.accounts = decoded
+            loadedAccounts = state.accounts
+            loadedActiveID = state.activeAccountID
+            loadedFromSharedFile = true
         }
-        let rawID = defaults.string(forKey: activeAccountKey) ?? sharedDefaults?.string(forKey: activeAccountKey)
-        if let rawID,
-           let uuid = UUID(uuidString: rawID),
-           accounts.contains(where: { $0.id == uuid })
-        {
-            self.activeAccountID = uuid
+
+        // 2. Fall back to shared App Group UserDefaults, then standard app UserDefaults.
+        if loadedAccounts.isEmpty {
+            let source = sharedDefaults?.data(forKey: accountsKey) ?? defaults.data(forKey: accountsKey)
+            if let data = source,
+               let decoded = try? JSONDecoder().decode([ServerAccount].self, from: data)
+            {
+                loadedAccounts = decoded
+            }
+            let rawID = sharedDefaults?.string(forKey: activeAccountKey) ?? defaults.string(forKey: activeAccountKey)
+            if let rawID, let uuid = UUID(uuidString: rawID) {
+                loadedActiveID = uuid
+            }
+        }
+
+        self.accounts = loadedAccounts
+        if let loadedActiveID, loadedAccounts.contains(where: { $0.id == loadedActiveID }) {
+            self.activeAccountID = loadedActiveID
         } else {
-            self.activeAccountID = accounts.first?.id
+            self.activeAccountID = loadedAccounts.first?.id
+        }
+
+        // 3. Backfill shared storage & migrate legacy Keychain items so extensions work immediately
+        //    even for accounts that signed in before the App Group was enabled.
+        if !loadedAccounts.isEmpty {
+            for account in loadedAccounts {
+                keychain.migrateSecretToSharedGroupIfNeeded(for: account.id)
+            }
+            let sharedDefaultsMissing = sharedDefaults?.data(forKey: accountsKey) == nil
+            if !loadedFromSharedFile || sharedDefaultsMissing {
+                persistSharedStorageOnly()
+            }
         }
     }
 
     private func persist() {
         if let data = try? JSONEncoder().encode(accounts) {
             defaults.set(data, forKey: accountsKey)
-            sharedDefaults?.set(data, forKey: accountsKey)
         }
         defaults.set(activeAccountID?.uuidString, forKey: activeAccountKey)
+        persistSharedStorageOnly()
+    }
+
+    private func persistSharedStorageOnly() {
+        if let data = try? JSONEncoder().encode(accounts) {
+            sharedDefaults?.set(data, forKey: accountsKey)
+        }
         sharedDefaults?.set(activeAccountID?.uuidString, forKey: activeAccountKey)
+
+        if let fileURL = sharedStateFileURL {
+            if accounts.isEmpty {
+                try? FileManager.default.removeItem(at: fileURL)
+            } else {
+                let state = SharedAccountsState(accounts: accounts, activeAccountID: activeAccountID)
+                if let encoded = try? JSONEncoder().encode(state) {
+                    try? encoded.write(to: fileURL, options: [.atomic])
+                }
+            }
+        }
     }
 }
