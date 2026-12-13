@@ -321,6 +321,17 @@ struct TimelineScreen: View {
                 )
                 .ignoresSafeArea(edges: .bottom)
             }
+        } else if let account = appState.activeAccount {
+            ContentUnavailableView {
+                Label("Sign In Required", systemImage: "key.slash")
+            } description: {
+                Text("Your saved credentials for \(account.hostDisplayName) are no longer available. Sign in again to reconnect.")
+            } actions: {
+                Button("Sign In Again") {
+                    appState.isAddServerSheetPresented = true
+                }
+                .buttonStyle(.borderedProminent)
+            }
         }
     }
 

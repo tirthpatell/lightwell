@@ -21,10 +21,8 @@ public struct KeychainStore: Sendable {
         let data = Data(secret.utf8)
         let key = accountID.uuidString
 
-        // Remove any prior entries in both shared and default access groups so reads are unambiguous.
-        deleteSecret(for: accountID)
-
         if let accessGroup {
+            deleteItem(accountKey: key, accessGroup: accessGroup)
             let sharedStatus = addItem(data: data, accountKey: key, accessGroup: accessGroup)
             if sharedStatus == errSecSuccess {
                 return
@@ -36,6 +34,7 @@ public struct KeychainStore: Sendable {
             }
         }
 
+        deleteItem(accountKey: key, accessGroup: nil)
         let fallbackStatus = addItem(data: data, accountKey: key, accessGroup: nil)
         guard fallbackStatus == errSecSuccess else {
             throw KeychainError.unhandledError(status: fallbackStatus)
@@ -50,8 +49,10 @@ public struct KeychainStore: Sendable {
         return copyItem(accountKey: key, accessGroup: nil)
     }
 
-    /// Migrates an existing legacy (ungrouped) Keychain item into the shared App Group access group
+    /// Copies an existing legacy (ungrouped) Keychain item into the shared App Group access group
     /// so extensions immediately gain access without requiring the user to sign in again.
+    /// Note: Never call `SecItemDelete` without `kSecAttrAccessGroup` after adding, because omitting
+    /// `kSecAttrAccessGroup` in `SecItemDelete` wildcard-deletes matching items across all groups.
     public func migrateSecretToSharedGroupIfNeeded(for accountID: UUID) {
         guard let accessGroup else { return }
         let key = accountID.uuidString
@@ -61,10 +62,7 @@ public struct KeychainStore: Sendable {
         guard let legacySecret = copyItem(accountKey: key, accessGroup: nil) else {
             return
         }
-        let status = addItem(data: Data(legacySecret.utf8), accountKey: key, accessGroup: accessGroup)
-        if status == errSecSuccess {
-            deleteItem(accountKey: key, accessGroup: nil)
-        }
+        _ = addItem(data: Data(legacySecret.utf8), accountKey: key, accessGroup: accessGroup)
     }
 
     public func deleteSecret(for accountID: UUID) {
