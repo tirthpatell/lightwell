@@ -4,6 +4,13 @@ All notable changes to **Lightwell** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-13
+
+### Fixed
+- **Share Extension Authentication & Migration:** Store account state atomically in the shared App Group container alongside `UserDefaults` and store/migrate Keychain credentials in the shared App Group access group so Share-to-Upload works reliably out of the box and across upgrades.
+- **Share Extension Local Network & Media Loading:** Added `NSLocalNetworkUsageDescription` to `LightwellShareExtension`, raised share attachment limits (`100` images / `25` videos), added fallback media loaders (including Files app URLs), preserved file creation dates, and surfaced clear error headings/messages.
+- **Missing Credential Fallback:** Show a clear "Sign In Required" prompt instead of an empty screen if saved Keychain credentials are ever missing for an active account.
+
 ## [1.0.0] - 2026-12-06
 
 ### Added
