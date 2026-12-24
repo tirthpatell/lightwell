@@ -3,8 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md', LICENSE, NOTICE, 'docs/**']
   pull_request:
     branches: [main]
+    paths-ignore: ['**.md', LICENSE, NOTICE, 'docs/**']
   workflow_dispatch:
 
 concurrency:
@@ -15,13 +17,13 @@ permissions:
   contents: read
 
 jobs:
-  build-and-test:
-    name: Test & Build (iOS Simulator)
+  test:
+    name: Test LightwellKit
     runs-on: macos-26
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Select Xcode 26+
         run: |
@@ -37,12 +39,49 @@ jobs:
         working-directory: ios/LightwellKit
         run: swift test
 
+  build:
+    name: Build (iOS Simulator)
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Select Xcode 26+
+        id: xcode
+        run: |
+          set -euo pipefail
+          XCODE_APP=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE_APP" ]; then
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
+          xcodebuild -version
+          swift --version
+          echo "build=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
+
       - name: Install XcodeGen
-        run: brew install xcodegen
+        env:
+          VERSION: 2.49.1
+          SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" "https://github.com/yonaskolb/XcodeGen/releases/download/$VERSION/xcodegen.zip"
+          echo "$SHA256  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
 
       - name: Generate Xcode Project
         working-directory: ios/App
         run: xcodegen generate
+
+      # Xcode looks results up by the content of what goes in, so an older cache is safe.
+      - name: Restore Compilation Cache
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/compilation-cache
+          key: compilation-cache-${{ steps.xcode.outputs.build }}-${{ hashFiles('ios/**') }}
+          restore-keys: compilation-cache-${{ steps.xcode.outputs.build }}-
 
       - name: Build Lightwell + Extensions (iOS Simulator)
         working-directory: ios/App
@@ -56,6 +95,10 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            COMPILATION_CACHE_ENABLE_CACHING=YES \
+            COMPILATION_CACHE_CAS_PATH="$HOME/compilation-cache" \
+            COMPILATION_CACHE_LIMIT_SIZE=1G \
             build
 
           APP_DIR="$RUNNER_TEMP/DerivedData/Build/Products/Debug-iphonesimulator/Lightwell.app"
@@ -63,3 +106,10 @@ jobs:
           test -d "$APP_DIR/PlugIns/LightwellWidgets.appex"
           test -d "$APP_DIR/PlugIns/LightwellShareExtension.appex"
           echo "Verified Lightwell.app, LightwellWidgets.appex, and LightwellShareExtension.appex"
+
+      - name: Save Compilation Cache
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/compilation-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
