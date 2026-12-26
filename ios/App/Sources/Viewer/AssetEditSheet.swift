@@ -34,6 +34,7 @@ struct AssetEditSheet: View {
     let onSaved: () -> Void
 
     @State private var previewImage: UIImage?
+    @State private var fetchedAsset: Asset?
     @State private var rotationDegrees: Int = 0
     @State private var mirroredHorizontal = false
     @State private var mirroredVertical = false
@@ -41,8 +42,15 @@ struct AssetEditSheet: View {
     @State private var hasServerEdits = false
     @State private var isSaving = false
 
-    private var hasPendingEdits: Bool {
-        rotationDegrees != 0 || mirroredHorizontal || mirroredVertical || cropPreset != .original
+    private var details: Asset? { asset ?? fetchedAsset }
+
+    private var plan: PhotoEditPlan {
+        PhotoEditPlan(
+            rotation: ((rotationDegrees % 360) + 360) % 360,
+            mirroredHorizontal: mirroredHorizontal,
+            mirroredVertical: mirroredVertical,
+            cropRatio: cropPreset.ratio
+        )
     }
 
     var body: some View {
@@ -52,14 +60,29 @@ struct AssetEditSheet: View {
 
                 ZStack {
                     if let img = previewImage {
-                        Image(uiImage: img)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .rotationEffect(.degrees(Double(rotationDegrees)))
-                            .scaleEffect(
-                                x: mirroredHorizontal ? -1 : 1,
-                                y: mirroredVertical ? -1 : 1
+                        // The rotated photo's own frame, so a sideways photo fits and the crop box matches it.
+                        let size = img.size
+                        Color.clear
+                            .aspectRatio(
+                                plan.isSideways ? size.height / size.width : size.width / size.height,
+                                contentMode: .fit
                             )
+                            .overlay {
+                                GeometryReader { geo in
+                                    Image(uiImage: img)
+                                        .resizable()
+                                        .frame(
+                                            width: plan.isSideways ? geo.size.height : geo.size.width,
+                                            height: plan.isSideways ? geo.size.width : geo.size.height
+                                        )
+                                        .rotationEffect(.degrees(Double(rotationDegrees)))
+                                        .scaleEffect(
+                                            x: mirroredHorizontal ? -1 : 1,
+                                            y: mirroredVertical ? -1 : 1
+                                        )
+                                        .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                                }
+                            }
                             .overlay {
                                 if let ratio = cropPreset.ratio {
                                     cropOverlay(targetRatio: ratio)
@@ -107,11 +130,11 @@ struct AssetEditSheet: View {
                 HStack(spacing: 28) {
                     editToolButton(title: "Rotate Left", icon: "rotate.left") {
                         Haptics.lightImpact()
-                        rotationDegrees = (rotationDegrees + 270) % 360
+                        rotationDegrees -= 90
                     }
                     editToolButton(title: "Rotate Right", icon: "rotate.right") {
                         Haptics.lightImpact()
-                        rotationDegrees = (rotationDegrees + 90) % 360
+                        rotationDegrees += 90
                     }
                     editToolButton(title: "Flip H", icon: "arrow.left.and.right.righttriangle.left.righttriangle.right") {
                         Haptics.selection()
@@ -151,7 +174,7 @@ struct AssetEditSheet: View {
                         Task { await applyEdits() }
                     }
                     .fontWeight(.semibold)
-                    .disabled(!hasPendingEdits || isSaving)
+                    .disabled(plan == PhotoEditPlan() || isSaving)
                 }
             }
             .task {
@@ -189,12 +212,15 @@ struct AssetEditSheet: View {
     }
 
     private func loadPreviewAndStatus() async {
-        guard let account = appState.activeAccount,
-              let client = appState.activeClient
-        else { return }
-
-        let key = ImagePipeline.RequestKey(accountID: account.id, resourceID: item.id, variant: .preview, maxPixelSize: 1600)
-        previewImage = try? await appState.imagePipeline.image(for: key, client: client)
+        guard let client = appState.activeClient else { return }
+        // New edits replace the old ones, so the editor starts from the untouched photo.
+        do {
+            let data = try await client.fetchData(url: client.thumbnailURL(assetID: item.id, size: .preview, edited: false))
+            previewImage = await UIImage(data: data)?.byPreparingForDisplay()
+        } catch {
+            appState.showError(error)
+        }
+        if asset == nil { fetchedAsset = try? await client.fetchAsset(id: item.id) }
         if let existing = try? await client.fetchAssetEdits(id: item.id) {
             hasServerEdits = !existing.edits.isEmpty
         }
@@ -205,43 +231,20 @@ struct AssetEditSheet: View {
               let client = appState.activeClient
         else { return }
 
-        var actions: [AssetEditActionItem] = []
-        if rotationDegrees != 0 {
-            actions.append(.rotate(RotateParameters(angle: rotationDegrees)))
+        let size = details?.originalPixelSize
+        // Without the real size the crop would cut out the wrong part.
+        guard size != nil || plan.cropRatio == nil else {
+            appState.showToast("The photo’s size is unknown, so it can’t be cropped.", icon: "exclamationmark.triangle.fill")
+            return
         }
-        if mirroredHorizontal {
-            actions.append(.mirror(MirrorParameters(axis: .horizontal)))
-        }
-        if mirroredVertical {
-            actions.append(.mirror(MirrorParameters(axis: .vertical)))
-        }
-        if let targetRatio = cropPreset.ratio {
-            let rawW = asset?.pixelWidth ?? Int(previewImage?.size.width ?? 1000)
-            let rawH = asset?.pixelHeight ?? Int(previewImage?.size.height ?? 1000)
-            let rotatedSwap = (rotationDegrees == 90 || rotationDegrees == 270)
-            let effW = Double(rotatedSwap ? rawH : rawW)
-            let effH = Double(rotatedSwap ? rawW : rawH)
-            let currentRatio = effW / max(effH, 1)
-            let cropW: Double
-            let cropH: Double
-            if currentRatio > targetRatio {
-                cropH = effH
-                cropW = effH * targetRatio
-            } else {
-                cropW = effW
-                cropH = effW / targetRatio
-            }
-            let x = Int(((effW - cropW) / 2.0).rounded())
-            let y = Int(((effH - cropH) / 2.0).rounded())
-            actions.append(.crop(CropParameters(x: x, y: y, width: Int(cropW.rounded()), height: Int(cropH.rounded()))))
-        }
-
+        let actions = plan.actions(originalWidth: size?.width ?? 0, originalHeight: size?.height ?? 0)
         guard !actions.isEmpty else { return }
         isSaving = true
         defer { isSaving = false }
         do {
             _ = try await client.applyAssetEdits(id: item.id, edits: actions)
-            await appState.imagePipeline.invalidateAsset(item.id, accountID: account.id)
+            await waitForNewPreview(client: client)
+            await appState.imagePipeline.refreshAsset(item.id, accountID: account.id, client: client)
             Haptics.success()
             appState.notifyLibraryChanged()
             appState.showToast("Edits saved", icon: "crop.rotate")
@@ -249,7 +252,16 @@ struct AssetEditSheet: View {
             dismiss()
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
+        }
+    }
+
+    /// The server renders the new preview in the background; loading it earlier would bring back the old one.
+    private func waitForNewPreview(client: ImmichClient) async {
+        for _ in 0..<20 {
+            try? await Task.sleep(for: .milliseconds(500))
+            let current = try? await client.fetchAsset(id: item.id)
+            if let current, current.thumbhash != (details?.thumbhash ?? item.thumbhash) { return }
         }
     }
 
@@ -261,7 +273,8 @@ struct AssetEditSheet: View {
         defer { isSaving = false }
         do {
             try await client.removeAssetEdits(id: item.id)
-            await appState.imagePipeline.invalidateAsset(item.id, accountID: account.id)
+            await waitForNewPreview(client: client)
+            await appState.imagePipeline.refreshAsset(item.id, accountID: account.id, client: client)
             Haptics.success()
             appState.notifyLibraryChanged()
             appState.showToast("Reverted to original", icon: "arrow.uturn.backward")
@@ -269,7 +282,7 @@ struct AssetEditSheet: View {
             dismiss()
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 }

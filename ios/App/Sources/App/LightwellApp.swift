@@ -1,4 +1,3 @@
-import BackgroundTasks
 import LightwellApple
 import SwiftUI
 
@@ -12,16 +11,7 @@ struct LightwellApp: App {
                 .environment(appState)
         }
         .backgroundTask(.appRefresh(PhotoLibraryBackupService.backgroundTaskIdentifier)) {
-            await performBackgroundBackup()
+            await appState.performBackgroundBackup()
         }
-    }
-
-    @MainActor
-    private func performBackgroundBackup() async {
-        guard appState.backupService.configuration.isEnabled,
-              appState.backupService.configuration.backgroundSyncEnabled,
-              let client = appState.activeClient
-        else { return }
-        _ = await appState.backupService.startBackup(using: client)
     }
 }

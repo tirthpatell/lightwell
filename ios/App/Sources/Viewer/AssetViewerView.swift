@@ -169,7 +169,8 @@ struct AssetViewerView: View {
                     }
 
                     Menu {
-                        if currentItem?.isVideo != true {
+                        // Immich cannot edit videos or Live Photos.
+                        if currentItem?.isVideo != true, currentItem?.isLivePhoto != true {
                             Button {
                                 Haptics.selection()
                                 showEditSheet = true
@@ -340,6 +341,8 @@ struct AssetViewerView: View {
             if let item = currentItem {
                 AssetEditSheet(item: item, asset: detailCache[item.id]) {
                     imageReloadNonce = UUID()
+                    detailCache[item.id] = nil
+                    Task { await loadCurrentAssetDetails() }
                 }
             }
         }
@@ -374,8 +377,13 @@ struct AssetViewerView: View {
         }
         .sheet(isPresented: $showStackSheet) {
             if let stackID = currentAsset?.stack?.id {
-                StackDetailSheet(stackID: stackID) {
+                StackDetailSheet(stackID: stackID) { selectedItems, idx in
                     showStackSheet = false
+                    items = selectedItems
+                    currentIndex = idx
+                } onUnstacked: {
+                    showStackSheet = false
+                    detailCache = [:]
                     appState.notifyLibraryChanged()
                 }
                 .presentationDetents([.medium, .large])
@@ -393,11 +401,11 @@ struct AssetViewerView: View {
             }
         }
         .confirmationDialog(
-            "Move to Trash?",
+            isCurrentTrashed ? "Delete Permanently?" : "Move to Trash?",
             isPresented: $showDeleteConfirm,
             titleVisibility: .visible
         ) {
-            Button("Move to Trash", role: .destructive) {
+            Button(isCurrentTrashed ? "Delete Permanently" : "Move to Trash", role: .destructive) {
                 Task { await trashCurrentAsset() }
             }
             Button("Cancel", role: .cancel) {}
@@ -409,7 +417,9 @@ struct AssetViewerView: View {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 4) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                        // Indices, not items: copying a library of 50,000 on every change of the toolbar is slow.
+                        ForEach(items.indices, id: \.self) { idx in
+                            let item = items[idx]
                             let isSelected = idx == currentIndex
                             Button {
                                 Haptics.selection()
@@ -419,7 +429,8 @@ struct AssetViewerView: View {
                                     resourceID: item.id,
                                     variant: .thumbnail,
                                     thumbhash: item.thumbhash,
-                                    maxPixelSize: 120
+                                    maxPixelSize: 120,
+                                    isPrivate: item.visibility == .locked
                                 )
                                 .frame(width: isSelected ? 40 : 28, height: 42)
                                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -451,9 +462,8 @@ struct AssetViewerView: View {
     }
 
     private var formattedCaptureHeader: String? {
-        let date = currentAsset?.captureDate ?? ImmichDateParser.parse(currentItem?.fileCreatedAt)
-        guard let date else { return nil }
-        return date.formatted(date: .abbreviated, time: .shortened)
+        (currentAsset?.captureDate ?? currentItem?.captureDate)?
+            .wallClockFormatted(date: .abbreviated, time: .shortened)
     }
 
     private var fallbackLocation: String? {
@@ -469,7 +479,28 @@ struct AssetViewerView: View {
         else { return }
         if let asset = try? await client.fetchAsset(id: item.id) {
             detailCache[item.id] = asset
+            // Map and widget entries do not know that they are videos, Live Photos or favorites.
+            let detailed = TimelineItem(asset: asset)
+            updateItem(item.id) { current in
+                if current.isVideo != detailed.isVideo || current.livePhotoVideoId != detailed.livePhotoVideoId {
+                    current = detailed
+                } else {
+                    current.isFavorite = detailed.isFavorite
+                }
+            }
         }
+    }
+
+    /// By id: the user may have swiped on, or the item may be gone, by the time the server has answered.
+    private func updateItem(_ id: String, _ change: (inout TimelineItem) -> Void) {
+        let index = items.indices.contains(currentIndex) && items[currentIndex].id == id
+            ? currentIndex
+            : items.firstIndex { $0.id == id }
+        if let index { change(&items[index]) }
+    }
+
+    private var isCurrentTrashed: Bool {
+        currentAsset?.isTrashed ?? currentItem?.isTrashed ?? false
     }
 
     private func prefetchAdjacentPreviews() async {
@@ -485,7 +516,8 @@ struct AssetViewerView: View {
                     accountID: account.id,
                     resourceID: items[idx].id,
                     variant: .preview,
-                    maxPixelSize: 2400
+                    maxPixelSize: 2400,
+                    isPrivate: items[idx].visibility == .locked
                 )
             )
         }
@@ -499,7 +531,7 @@ struct AssetViewerView: View {
               let client = appState.activeClient
         else { return }
         let next = !item.isFavorite
-        items[currentIndex].isFavorite = next
+        updateItem(item.id) { $0.isFavorite = next }
         favoriteBounce += 1
         Haptics.favorite(added: next)
         do {
@@ -510,9 +542,9 @@ struct AssetViewerView: View {
             }
             appState.notifyLibraryChanged()
         } catch {
-            items[currentIndex].isFavorite = !next
+            updateItem(item.id) { $0.isFavorite = !next }
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 
@@ -523,51 +555,64 @@ struct AssetViewerView: View {
         do {
             let updated = try await client.updateAsset(id: item.id, update: UpdateAssetRequest(visibility: nextVis))
             detailCache[item.id] = updated
+            updateItem(item.id) { $0.visibility = nextVis }
             Haptics.success()
             appState.notifyLibraryChanged()
             appState.showToast(nextVis == .archive ? "Archived" : "Unarchived", icon: "archivebox.fill")
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 
     private func toggleLockedCurrent() async {
-        guard let item = currentItem, let client = appState.activeClient else { return }
+        guard let item = currentItem, let account = appState.activeAccount, let client = appState.activeClient
+        else { return }
         let currentlyLocked = (currentAsset?.effectiveVisibility ?? item.visibility) == .locked
         let nextVis: AssetVisibility = currentlyLocked ? .timeline : .locked
         do {
-            let updated = try await client.updateAsset(id: item.id, update: UpdateAssetRequest(visibility: nextVis))
-            detailCache[item.id] = updated
+            _ = try await client.updateAsset(id: item.id, update: UpdateAssetRequest(visibility: nextVis))
+            if nextVis == .locked {
+                await appState.imagePipeline.invalidateAsset(item.id, accountID: account.id)
+                await appState.widgetStore.clear()
+                MediaPlaybackFactory.removeExports()
+            }
             Haptics.success()
             appState.notifyLibraryChanged()
             appState.showToast(
                 nextVis == .locked ? "Moved to Locked Folder" : "Removed from Locked Folder",
                 icon: nextVis == .locked ? "lock.fill" : "lock.open.fill"
             )
+            removeFromViewer(item.id)
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 
     private func trashCurrentAsset() async {
         guard let item = currentItem, let client = appState.activeClient else { return }
         do {
-            try await client.deleteAssets(ids: [item.id], force: false)
+            let isPermanent = isCurrentTrashed
+            try await client.deleteAssets(ids: [item.id], force: isPermanent)
             Haptics.warning()
-            items.remove(at: currentIndex)
             appState.notifyLibraryChanged()
-            appState.showToast("Moved to Trash", icon: "trash.fill")
-            if items.isEmpty {
-                dismiss()
-            } else {
-                currentIndex = min(currentIndex, items.count - 1)
-            }
+            appState.showToast(isPermanent ? "Deleted permanently" : "Moved to Trash", icon: "trash.fill")
+            removeFromViewer(item.id)
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
+    }
+
+    private func removeFromViewer(_ id: String) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        if items.count == 1 {
+            dismiss()
+            return
+        }
+        if index < currentIndex || currentIndex == items.count - 1 { currentIndex -= 1 }
+        items.remove(at: index)
     }
 
     private func shareOriginalFile() async {
@@ -579,12 +624,13 @@ struct AssetViewerView: View {
             let fileURL = try await MediaPlaybackFactory.downloadOriginalToTemporaryFile(
                 assetID: item.id,
                 suggestedFilename: filename,
+                edited: currentAsset?.isEdited ?? false,
                 client: client
             )
             shareFileURL = fileURL
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 
@@ -604,7 +650,7 @@ struct AssetViewerView: View {
             appState.showToast("Saved to Apple Photos", icon: "checkmark.circle.fill")
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 
@@ -661,11 +707,11 @@ struct AssetViewerView: View {
                 CreateSharedLinkRequest(type: "INDIVIDUAL", assetIds: [item.id])
             )
             Haptics.success()
-            shareLinkURL = client.publicShareURL(for: link)
+            shareLinkURL = appState.publicShareURL(for: link)
             await appState.refreshActiveAccountMetadata()
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 }
@@ -677,6 +723,26 @@ private protocol ViewerPageController: UIViewController {
     var itemID: String { get }
     var isZoomedIn: Bool { get }
     func reloadMedia()
+}
+
+private extension TimelineItem {
+    func imageKey(
+        _ variant: ImagePipeline.RequestKey.Variant,
+        maxPixelSize: Int,
+        accountID: UUID
+    ) -> ImagePipeline.RequestKey {
+        ImagePipeline.RequestKey(
+            accountID: accountID,
+            resourceID: id,
+            variant: variant,
+            maxPixelSize: maxPixelSize,
+            isPrivate: visibility == .locked
+        )
+    }
+
+    func showsSamePage(as other: TimelineItem) -> Bool {
+        id == other.id && isVideo == other.isVideo && livePhotoVideoId == other.livePhotoVideoId
+    }
 }
 
 private struct AssetPagerView: UIViewControllerRepresentable {
@@ -775,6 +841,11 @@ private final class AssetPagerContainerViewController: UIViewController,
     }()
 
     private var isDismissing = false
+    private var isAnimatingPageChange = false
+    /// A change that arrived while pages were moving; applied by `pendingChangeTask` once they rest.
+    private var pendingIndex: Int?
+    private var pendingItemsChanged = false
+    private var pendingChangeTask: Task<Void, Never>?
 
     init(
         items: [TimelineItem],
@@ -852,9 +923,10 @@ private final class AssetPagerContainerViewController: UIViewController,
         self.onInteractiveDismissComplete = onInteractiveDismissComplete
         self.onSwipeUpInspector = onSwipeUpInspector
 
-        let itemsChanged = (newItems.count != items.count)
-            || (items.indices.contains(currentIndex) && newItems.indices.contains(targetIndex)
-                && items[currentIndex].id != newItems[targetIndex].id)
+        let itemsChanged = newItems.count != items.count
+            || !newItems.indices.contains(currentIndex)
+            || !items.indices.contains(currentIndex)
+            || !newItems[currentIndex].showsSamePage(as: items[currentIndex])
         let nonceChanged = (reloadNonce != lastReloadNonce)
 
         self.items = newItems
@@ -862,16 +934,61 @@ private final class AssetPagerContainerViewController: UIViewController,
 
         let clampedTarget = min(max(targetIndex, 0), max(newItems.count - 1, 0))
 
-        if itemsChanged || clampedTarget != currentIndex {
+        if isPaging, itemsChanged || clampedTarget != currentIndex {
+            pendingIndex = clampedTarget
+            pendingItemsChanged = pendingItemsChanged || itemsChanged
+            applyPendingChangeWhenIdle()
+        } else if itemsChanged || clampedTarget != currentIndex {
             let direction: UIPageViewController.NavigationDirection = clampedTarget >= currentIndex ? .forward : .reverse
-            let shouldAnimate = !itemsChanged && abs(clampedTarget - currentIndex) == 1
-            currentIndex = clampedTarget
-            if let page = makePage(at: clampedTarget) {
-                pageViewController.setViewControllers([page], direction: direction, animated: shouldAnimate)
-            }
-        } else if nonceChanged, let current = pageViewController.viewControllers?.first as? any ViewerPageController {
+            let shouldAnimate = !itemsChanged && pendingIndex == nil && abs(clampedTarget - currentIndex) == 1
+            show(clampedTarget, direction: direction, animated: shouldAnimate)
+        } else if nonceChanged, let current = currentPage {
             current.reloadMedia()
         }
+    }
+
+    private func show(_ index: Int, direction: UIPageViewController.NavigationDirection = .forward, animated: Bool) {
+        pendingIndex = nil
+        pendingItemsChanged = false
+        currentIndex = index
+        guard let page = makePage(at: index) else { return }
+        isAnimatingPageChange = animated
+        pageViewController.setViewControllers([page], direction: direction, animated: animated) { [weak self] _ in
+            if animated { self?.isAnimatingPageChange = false }
+        }
+    }
+
+    private var currentPage: (any ViewerPageController)? {
+        pageViewController.viewControllers?.first as? any ViewerPageController
+    }
+
+    /// Replacing the pages in the middle of a swipe or another change makes UIPageViewController throw.
+    private var isPaging: Bool {
+        isAnimatingPageChange || pageViewController.view.subviews.contains {
+            guard let scrollView = $0 as? UIScrollView else { return false }
+            return scrollView.isDragging || scrollView.isDecelerating
+        }
+    }
+
+    /// Checks repeatedly because UIPageViewController does not report every swipe that springs back.
+    private func applyPendingChangeWhenIdle() {
+        guard pendingChangeTask == nil else { return }
+        pendingChangeTask = Task { [weak self] in
+            while self?.isPaging == true, !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            guard let self else { return }
+            pendingChangeTask = nil
+            guard let index = pendingIndex, !Task.isCancelled else { return }
+            show(min(max(index, 0), max(items.count - 1, 0)), animated: false)
+            onIndexChanged(currentIndex)
+        }
+    }
+
+    /// Where the page's item is now. Items may have been removed since the page was made.
+    private func position(of page: any ViewerPageController) -> Int {
+        if items.indices.contains(page.pageIndex), items[page.pageIndex].id == page.itemID { return page.pageIndex }
+        return items.firstIndex { $0.id == page.itemID } ?? page.pageIndex
     }
 
     private func makePage(at index: Int) -> (any ViewerPageController)? {
@@ -905,7 +1022,7 @@ private final class AssetPagerContainerViewController: UIViewController,
         viewControllerBefore viewController: UIViewController
     ) -> UIViewController? {
         guard let page = viewController as? any ViewerPageController else { return nil }
-        return makePage(at: page.pageIndex - 1)
+        return makePage(at: position(of: page) - 1)
     }
 
     func pageViewController(
@@ -913,7 +1030,7 @@ private final class AssetPagerContainerViewController: UIViewController,
         viewControllerAfter viewController: UIViewController
     ) -> UIViewController? {
         guard let page = viewController as? any ViewerPageController else { return nil }
-        return makePage(at: page.pageIndex + 1)
+        return makePage(at: position(of: page) + 1)
     }
 
     // MARK: - UIPageViewControllerDelegate
@@ -924,11 +1041,14 @@ private final class AssetPagerContainerViewController: UIViewController,
         previousViewControllers: [UIViewController],
         transitionCompleted completed: Bool
     ) {
-        guard completed, let current = pageViewController.viewControllers?.first as? any ViewerPageController else {
-            return
+        guard completed, let current = currentPage else { return }
+        // A jump requested during the swipe wins over the swipe; changed items only move its target.
+        if pendingIndex != nil {
+            guard pendingItemsChanged else { return }
+            pendingIndex = position(of: current)
         }
-        currentIndex = current.pageIndex
-        onIndexChanged(current.pageIndex)
+        currentIndex = min(max(position(of: current), 0), max(items.count - 1, 0))
+        onIndexChanged(currentIndex)
     }
 
     // MARK: - UIGestureRecognizerDelegate & Interactive Vertical Dismiss
@@ -1031,7 +1151,8 @@ private final class PhotoPageViewController: UIViewController, UIScrollViewDeleg
     private let imagePipeline: ImagePipeline
     private let onSingleTap: () -> Void
 
-    private var hasLoadedOriginal = false
+    private var hasRequestedOriginal = false
+    private var isShowingOriginal = false
     private var loadTask: Task<Void, Never>?
     private var originalTask: Task<Void, Never>?
     private var livePhotoTask: Task<Void, Never>?
@@ -1146,7 +1267,10 @@ private final class PhotoPageViewController: UIViewController, UIScrollViewDeleg
     }
 
     func reloadMedia() {
-        hasLoadedOriginal = false
+        originalTask?.cancel()
+        hasRequestedOriginal = false
+        isShowingOriginal = false
+        scrollView.setZoomScale(1, animated: false)
         loadProgressivePhoto()
     }
 
@@ -1154,13 +1278,13 @@ private final class PhotoPageViewController: UIViewController, UIScrollViewDeleg
         loadTask?.cancel()
 
         // 1. Instant paint from memory cache (preview -> thumb -> thumbhash)
-        let previewKey = ImagePipeline.RequestKey(accountID: accountID, resourceID: item.id, variant: .preview, maxPixelSize: 2400)
+        let previewKey = item.imageKey(.preview, maxPixelSize: 2400, accountID: accountID)
         if let cachedPreview = imagePipeline.cachedImage(for: previewKey) {
             imageView.image = cachedPreview
             return
         }
 
-        let thumbKey = ImagePipeline.RequestKey(accountID: accountID, resourceID: item.id, variant: .thumbnail, maxPixelSize: 400)
+        let thumbKey = item.imageKey(.thumbnail, maxPixelSize: 400, accountID: accountID)
         if let cachedThumb = imagePipeline.cachedImage(for: thumbKey) {
             imageView.image = cachedThumb
         } else if let thumbHashImg = imagePipeline.thumbHashImage(for: item.thumbhash) {
@@ -1173,25 +1297,28 @@ private final class PhotoPageViewController: UIViewController, UIScrollViewDeleg
         loadTask = Task { @MainActor [weak self] in
             guard let preview = try? await pipeline.image(for: previewKey, client: client),
                   !Task.isCancelled,
-                  let self
+                  let self, !self.isShowingOriginal
             else { return }
             self.imageView.image = preview
         }
     }
 
     private func upgradeToOriginalIfNeeded() {
-        guard !hasLoadedOriginal else { return }
-        hasLoadedOriginal = true
-        let origKey = ImagePipeline.RequestKey(accountID: accountID, resourceID: item.id, variant: .original, maxPixelSize: 0)
+        guard !hasRequestedOriginal else { return }
+        hasRequestedOriginal = true
+        let origKey = item.imageKey(.original, maxPixelSize: 0, accountID: accountID)
         let pipeline = imagePipeline
         let client = client
         originalTask?.cancel()
         originalTask = Task { @MainActor [weak self] in
-            guard let orig = try? await pipeline.image(for: origKey, client: client),
-                  !Task.isCancelled,
-                  let self
-            else { return }
-            self.imageView.image = orig
+            let original = try? await pipeline.image(for: origKey, client: client)
+            guard !Task.isCancelled, let self else { return }
+            guard let original else {
+                self.hasRequestedOriginal = false
+                return
+            }
+            self.isShowingOriginal = true
+            self.imageView.image = original
         }
     }
 
@@ -1379,7 +1506,7 @@ private final class VideoPageViewController: UIViewController, ViewerPageControl
     }
 
     private func loadPoster() {
-        let previewKey = ImagePipeline.RequestKey(accountID: accountID, resourceID: item.id, variant: .preview, maxPixelSize: 1600)
+        let previewKey = item.imageKey(.preview, maxPixelSize: 1600, accountID: accountID)
         if let cached = imagePipeline.cachedImage(for: previewKey) {
             posterImageView.image = cached
         } else if let thumbHashImg = imagePipeline.thumbHashImage(for: item.thumbhash) {

@@ -22,7 +22,7 @@ private actor MockHTTPTransport: HTTPTransport {
             CapturedRequest(
                 method: request.httpMethod ?? "GET",
                 url: request.url!,
-                headers: request.allHTTPHeaderFields ?? [:],
+                headers: Dictionary(uniqueKeysWithValues: (request.allHTTPHeaderFields ?? [:]).map { ($0.key.lowercased(), $0.value) }),
                 body: request.httpBody
             )
         )
@@ -49,6 +49,12 @@ struct LightwellCoreTests {
 
         let explicit = try ServerURLNormalizer.normalize("https://photos.example.com:8443/immich/")
         #expect(explicit.absoluteString == "https://photos.example.com:8443/immich")
+
+        for (raw, scheme) in [("10.0.0.5", "http"), ("100.101.1.2:2283", "http"), ("172.20.0.3", "http"), ("nas:2283", "http"),
+                              ("immich.local", "http"), ("172.64.1.1", "https"), ("10.example.com", "https"), ("my.localhost.com", "https"),
+                              ("nas:x@photos.example.com", "https"), ("[2001:db8::1]:2283", "https"), ("[fd00::5]:2283", "http")] {
+            #expect(try ServerURLNormalizer.normalize(raw).scheme == scheme, "\(raw)")
+        }
 
         #expect(throws: ImmichError.self) {
             _ = try ServerURLNormalizer.normalize("   ")
@@ -102,6 +108,164 @@ struct LightwellCoreTests {
         #expect(ImmichDateParser.parse("2026-12-06T16:15:00") != nil)
         #expect(ImmichDateParser.parse("2026-12-01") != nil)
         #expect(ImmichDateParser.parse(nil) == nil)
+        #expect(ImmichDateParser.parse("") == nil)
+        #expect(ImmichDateParser.parse("not a date") == nil)
+        #expect(ImmichDateParser.parse("2026-13-01") == nil)
+
+        let expected = Date(timeIntervalSince1970: 1_796_573_700) // 2026-12-06T16:15:00Z
+        for raw in ["2026-12-06T16:15:00", "2026-12-06T16:15:00Z", "2026-12-06T16:15:00.000Z",
+                    "2026-12-06T08:15:00-08:00", "2026-12-06T21:45:00.000000+05:30", "2026-12-06T16:15:00+00"] {
+            #expect(ImmichDateParser.parse(raw) == expected, "\(raw)")
+        }
+        let precise = ImmichDateParser.parse("2026-12-06T18:37:24.638124+00:00")!.timeIntervalSince1970
+        #expect(abs(precise - 1_796_582_244.638124) < 0.0001)
+        #expect(ImmichDateParser.parse("1969-12-31T23:59:59Z")?.timeIntervalSince1970 == -1)
+        #expect(ImmichDateParser.parse("2024-02-29")?.timeIntervalSince1970 == 1_709_164_800)
+        #expect(ImmichDateParser.iso8601String(from: expected) == "2026-12-06T16:15:00.000Z")
+        #expect(ImmichDateParser.iso8601String(wallClock: expected, offset: -8 * 3600) == "2026-12-06T16:15:00.000-08:00")
+        #expect(ImmichDateParser.iso8601String(wallClock: expected, offset: 5.5 * 3600) == "2026-12-06T16:15:00.000+05:30")
+    }
+
+    @Test("Capture times keep the photographer's wall clock")
+    func wallClockTimes() throws {
+        let json = #"{"id":["a"],"fileCreatedAt":["2026-12-06T16:15:00"],"isFavorite":[false],"isImage":[true],"isTrashed":[false],"duration":[null],"thumbhash":[null],"ratio":[1],"livePhotoVideoId":[null],"localOffsetHours":[-8],"stack":[["stack-id","7"]]}"#
+        let item = try #require(JSONDecoder().decode(TimeBucketPayload.self, from: Data(json.utf8)).item(at: 0))
+        #expect(item.captureDate == ImmichDateParser.parse("2026-12-06T08:15:00"))
+        #expect(item.stackCount == 7)
+
+        let asset = try decodeAsset(#""fileCreatedAt":"2026-12-06T16:15:00.000Z","localDateTime":"2026-12-06T08:15:00.000Z""#)
+        #expect(asset.captureDate == item.captureDate)
+        #expect(asset.captureTimeZoneOffset == -8 * 3600)
+        #expect(TimeBucketSummary(timeBucket: "2025-01-01", count: 1).year == 2025)
+        #expect(TimeBucketSummary(timeBucket: "2025-01-01", count: 1).sectionTitle.contains("2025"))
+    }
+
+    private func decodeAsset(_ fields: String) throws -> Asset {
+        try JSONDecoder().decode(
+            Asset.self,
+            from: Data(#"{"id":"a","type":"IMAGE","originalFileName":"a.jpg","isFavorite":false,\#(fields)}"#.utf8)
+        )
+    }
+
+    @Test("Decodes v3 and v4 shapes: search total, null names, numeric prerelease, error lists")
+    func serverVersionDifferences() async throws {
+        let v4 = #"{"assets":{"count":0,"items":[],"nextPage":null,"nextCursor":null}}"#
+        let v3 = #"{"assets":{"total":0,"count":0,"items":[],"facets":[],"nextPage":"2"}}"#
+        #expect(try JSONDecoder().decode(SearchResponse.self, from: Data(v4.utf8)).assets.nextPage == nil)
+        #expect(try JSONDecoder().decode(SearchResponse.self, from: Data(v3.utf8)).assets.nextPage == "2")
+
+        let person = try JSONDecoder().decode(Person.self, from: Data(#"{"id":"p","name":null,"thumbnailPath":null}"#.utf8))
+        #expect(person.displayName == "Unnamed")
+        let user = try JSONDecoder().decode(UserProfile.self, from: Data(#"{"id":"u","email":"a@example.com","name":null}"#.utf8))
+        #expect(user.displayName == "a@example.com")
+        let rc = try JSONDecoder().decode(ServerVersion.self, from: Data(#"{"major":4,"minor":0,"patch":0,"prerelease":2}"#.utf8))
+        #expect(rc.formatted == "v4.0.0-rc.2")
+
+        let transport = MockHTTPTransport { req in
+            switch req.url!.lastPathComponent {
+            case "list": (400, Data(#"{"message":["a must be set","b must be set"]}"#.utf8))
+            case "login": (401, Data(#"{"message":"Incorrect email or password"}"#.utf8))
+            case "buckets": (401, Data(#"{"message":"Elevated permission is required"}"#.utf8))
+            case "me": (401, Data(#"{"message":"Invalid user token"}"#.utf8))
+            default: (400, Data(#"{"message":"Validation failed","errors":[{"message":"0 is not valid"}]}"#.utf8))
+            }
+        }
+        let base = URL(string: "https://photos.example.com")!
+        let signedOut = ImmichClient(baseURL: base, transport: transport)
+        let signedIn = ImmichClient(baseURL: base, credentials: .init(method: .sessionToken, secret: "t"), transport: transport)
+        await #expect(throws: ImmichError.serverError(statusCode: 400, message: "a must be set, b must be set")) {
+            _ = try await signedIn.fetchData(url: base.appending(path: "list"))
+        }
+        await #expect(throws: ImmichError.serverError(statusCode: 400, message: "0 is not valid")) {
+            _ = try await signedIn.fetchData(url: base.appending(path: "other"))
+        }
+        await #expect(throws: ImmichError.rejected("Incorrect email or password")) {
+            _ = try await signedOut.login(email: "a", password: "b")
+        }
+        await #expect(throws: ImmichError.rejected("Elevated permission is required")) {
+            _ = try await signedIn.fetchTimeBuckets(filter: .locked)
+        }
+        await #expect(throws: ImmichError.unauthorized) { _ = try await signedIn.fetchCurrentUser() }
+    }
+
+    @Test("Redirects keep the sign-in only on the same origin or an https upgrade")
+    func redirectCredentials() throws {
+        func allows(_ from: String, _ to: String) throws -> Bool {
+            try #require(URL(string: to)).mayReceiveCredentials(of: #require(URL(string: from)))
+        }
+        #expect(try allows("https://photos.example.com/api", "https://photos.example.com:443/other"))
+        #expect(try allows("http://photos.example.com/api", "https://photos.example.com/api"))
+        #expect(try !allows("https://photos.example.com/api", "http://photos.example.com/api"))
+        #expect(try !allows("https://photos.example.com/api", "https://login.example.com/api"))
+        #expect(try !allows("https://photos.example.com/api", "https://photos.example.com:8443/api"))
+    }
+
+    @Test("Updates use PUT and fall back to PATCH; clearing a rating sends null")
+    func updateMethodFallback() async throws {
+        let transport = MockHTTPTransport { req in
+            req.httpMethod == "PATCH"
+                ? (200, Data(#"{"id":"a","type":"IMAGE","originalFileName":"a.jpg","isFavorite":false,"fileCreatedAt":"2026-12-06T16:15:00Z"}"#.utf8))
+                : (404, Data())
+        }
+        let client = ImmichClient(baseURL: URL(string: "https://photos.example.com")!, transport: transport)
+        _ = try await client.updateAsset(id: "a", update: UpdateAssetRequest(rating: 0))
+        let captured = await transport.captured
+        #expect(captured.map(\.method) == ["PUT", "PATCH"])
+        #expect(String(decoding: captured[0].body ?? Data(), as: UTF8.self) == #"{"rating":null}"#)
+    }
+
+    @Test("Writes an upload body in one pass, with quoted names and the Live Photo link")
+    func uploadBody() throws {
+        let writer = try UploadBodyWriter(metadata: UploadMetadata(
+            filename: "a \"b\"\r\n.heic",
+            mimeType: "image/heic",
+            createdAt: Date(timeIntervalSince1970: 0),
+            modifiedAt: Date(timeIntervalSince1970: 0),
+            visibility: .hidden,
+            duration: 1.5
+        ))
+        try writer.append(Data("AB".utf8))
+        try writer.append(Data("CD".utf8))
+        let upload = try writer.finish(sha1Hex: "00", livePhotoVideoID: "video-1")
+        let body = String(decoding: try Data(contentsOf: upload.bodyURL), as: UTF8.self)
+        upload.discard()
+        #expect(body.contains("filename=\"a %22b%22%0D%0A.heic\"\r\nContent-Type: image/heic\r\n\r\nABCD\r\n--"))
+        #expect(body.contains("name=\"duration\"\r\n\r\n1500\r\n"))
+        #expect(body.contains("name=\"visibility\"\r\n\r\nhidden\r\n"))
+        #expect(body.hasSuffix("name=\"livePhotoVideoId\"\r\n\r\nvideo-1\r\n--\(upload.boundary)--\r\n"))
+        #expect(!FileManager.default.fileExists(atPath: upload.bodyURL.path))
+    }
+
+    @Test("Edit plans put the crop first, measured on the unrotated photo")
+    func editPlans() throws {
+        let plan = PhotoEditPlan(rotation: 90, mirroredHorizontal: true, cropRatio: 16.0 / 9.0)
+        #expect(plan.actions(originalWidth: 3000, originalHeight: 4000) == [
+            .crop(CropParameters(x: 375, y: 0, width: 2250, height: 4000)),
+            .rotate(RotateParameters(angle: 90)),
+            .mirror(MirrorParameters(axis: .horizontal)),
+        ])
+        #expect(PhotoEditPlan(cropRatio: 1).actions(originalWidth: 4000, originalHeight: 3001)
+            == [.crop(CropParameters(x: 499, y: 0, width: 3001, height: 3001))])
+        #expect(PhotoEditPlan().actions(originalWidth: 10, originalHeight: 10).isEmpty)
+
+        let sideways = try decodeAsset(#""fileCreatedAt":"2026-12-06T16:15:00Z","width":10,"height":10,"exifInfo":{"exifImageWidth":4000,"exifImageHeight":3000,"orientation":"6"}"#)
+        #expect(sideways.originalPixelSize?.width == 3000)
+        #expect(sideways.originalPixelSize?.height == 4000)
+    }
+
+    @Test("Keeping the best duplicate never trashes the whole group")
+    func duplicateKeepers() throws {
+        func group(_ keep: String) throws -> DuplicateGroup {
+            let asset = { (id: String, size: Int) in
+                #"{"id":"\#(id)","type":"IMAGE","originalFileName":"a","isFavorite":false,"fileCreatedAt":"2026-12-06","exifInfo":{"fileSizeInByte":\#(size)}}"#
+            }
+            let json = #"{"duplicateId":"d","assets":[\#(asset("a", 1)),\#(asset("b", 9))]\#(keep)}"#
+            return try JSONDecoder().decode(DuplicateGroup.self, from: Data(json.utf8))
+        }
+        #expect(try group(#","suggestedKeepAssetIds":["a"]"#).keepAssetIDs == ["a"])
+        #expect(try group(#","suggestedKeepAssetIds":[]"#).keepAssetIDs == ["b"])
+        #expect(try group(#","suggestedKeepAssetIds":["gone"]"#).keepAssetIDs == ["b"])
+        #expect(try group("").keepAssetIDs == ["b"])
     }
 
     @Test("Decodes real Immich ThumbHash into valid RGBA pixels")
@@ -162,14 +326,16 @@ struct LightwellCoreTests {
         #expect(buckets.count == 1)
         #expect(buckets[0].count == 5)
 
-        let upload = try await client.uploadAsset(
-            data: Data([0xFF, 0xD8, 0xFF]),
+        let writer = try UploadBodyWriter(metadata: UploadMetadata(
             filename: "sample.jpg",
             mimeType: "image/jpeg",
             createdAt: Date(timeIntervalSince1970: 1_700_000_000),
-            modifiedAt: Date(timeIntervalSince1970: 1_700_000_000),
-            sha1Hex: "abcdef"
-        )
+            modifiedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        ))
+        try writer.append(Data([0xFF, 0xD8, 0xFF]))
+        let prepared = try writer.finish(sha1Hex: "abcdef")
+        defer { prepared.discard() }
+        let upload = try await client.uploadAsset(prepared)
         #expect(upload.id == "new-asset-1")
 
         let captured = await transport.captured
@@ -259,7 +425,7 @@ struct LightwellCoreTests {
         let links = try await client.fetchSharedLinks()
         #expect(links.count == 1)
         #expect(links[0].displayTitle == "Trip")
-        #expect(client.publicShareURL(for: links[0]).absoluteString == "https://photos.example.com/share/secret-key")
+        #expect(ImmichClient.publicShareURL(for: links[0], publicBaseURL: client.baseURL).absoluteString == "https://photos.example.com/share/secret-key")
     }
 
     @Test("Round-trips WidgetPhotoSnapshot cleanly")

@@ -260,6 +260,10 @@ struct SearchFilterSheet: View {
     private func suggestionPicker(_ title: String, selection: Binding<String>, options: [String]) -> some View {
         Picker(title, selection: selection) {
             Text("Any").tag("")
+            // The current choice must be in the list while the options load.
+            if !selection.wrappedValue.isEmpty, !options.contains(selection.wrappedValue) {
+                Text(selection.wrappedValue).tag(selection.wrappedValue)
+            }
             ForEach(options, id: \.self) { opt in
                 Text(opt).tag(opt)
             }

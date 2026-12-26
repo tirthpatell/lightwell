@@ -11,11 +11,18 @@ public actor TimelineDiskCache {
     private let decoder = JSONDecoder()
 
     public init(databaseURL: URL? = nil) {
+        // Up to 1.0.1 the mirror lived in Caches.
+        let legacy = URL.cachesDirectory.appending(path: "Lightwell/timeline-mirror.sqlite").path
+        for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: legacy + suffix) }
         let url = databaseURL ?? Self.defaultDatabaseURL()
         try? FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
+        var folder = url.deletingLastPathComponent()
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? folder.setResourceValues(values)
         var handle: OpaquePointer?
         if sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK {
             self.db = handle
@@ -30,9 +37,8 @@ public actor TimelineDiskCache {
     }
 
     private static func defaultDatabaseURL() -> URL {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return caches.appending(path: "Lightwell", directoryHint: .isDirectory)
+        // Not in Caches: iOS may empty that, and offline albums need their photo list.
+        URL.applicationSupportDirectory.appending(path: "Lightwell", directoryHint: .isDirectory)
             .appending(path: "timeline-mirror.sqlite")
     }
 
@@ -64,7 +70,7 @@ public actor TimelineDiskCache {
         accountID: UUID,
         filter: TimelineFilter
     ) {
-        guard let db, let data = try? encoder.encode(buckets) else { return }
+        guard filter.isCacheable, let db, let data = try? encoder.encode(buckets) else { return }
         let sql = """
         INSERT INTO bucket_lists (account_id, filter_key, payload, updated_at)
         VALUES (?, ?, ?, ?)
@@ -109,7 +115,7 @@ public actor TimelineDiskCache {
         accountID: UUID,
         filter: TimelineFilter
     ) {
-        guard let db, let data = try? encoder.encode(payload) else { return }
+        guard filter.isCacheable, let db, let data = try? encoder.encode(payload) else { return }
         let sql = """
         INSERT INTO bucket_payloads (account_id, filter_key, time_bucket, payload, updated_at)
         VALUES (?, ?, ?, ?, ?)
@@ -155,6 +161,33 @@ public actor TimelineDiskCache {
         let length = Int(sqlite3_column_bytes(stmt, 0))
         let data = Data(bytes: bytes, count: length)
         return try? decoder.decode(TimeBucketPayload.self, from: data)
+    }
+
+    /// Drops months that no longer exist on the server.
+    public func removeBucketPayloads(notIn timeBuckets: Set<String>, accountID: UUID, filter: TimelineFilter) {
+        guard let db else { return }
+        let sql = "SELECT time_bucket FROM bucket_payloads WHERE account_id = ? AND filter_key = ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        bindText(stmt, index: 1, value: accountID.uuidString)
+        bindText(stmt, index: 2, value: filter.cacheKey)
+        var stale: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let text = sqlite3_column_text(stmt, 0) {
+                let bucket = String(cString: text)
+                if !timeBuckets.contains(bucket) { stale.append(bucket) }
+            }
+        }
+        sqlite3_finalize(stmt)
+        for bucket in stale {
+            let delete = "DELETE FROM bucket_payloads WHERE account_id = ? AND filter_key = ? AND time_bucket = ?;"
+            guard sqlite3_prepare_v2(db, delete, -1, &stmt, nil) == SQLITE_OK else { return }
+            bindText(stmt, index: 1, value: accountID.uuidString)
+            bindText(stmt, index: 2, value: filter.cacheKey)
+            bindText(stmt, index: 3, value: bucket)
+            sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
+        }
     }
 
     public func purgeAccount(_ accountID: UUID) {

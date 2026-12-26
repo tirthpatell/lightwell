@@ -10,7 +10,7 @@ public enum AuthMethod: String, Codable, Sendable, Hashable {
 /// Credentials (access token or API key) are stored separately in Keychain,
 /// namespaced by `id`.
 public struct ServerAccount: Codable, Sendable, Identifiable, Hashable {
-    public let id: UUID
+    public private(set) var id: UUID
     public var serverURL: URL
     public var localServerURL: URL?
     public var preferLocalURL: Bool
@@ -67,6 +67,13 @@ public struct ServerAccount: Codable, Sendable, Identifiable, Hashable {
         addedAt = try c.decodeIfPresent(Date.self, forKey: .addedAt) ?? Date()
     }
 
+    /// Signing in again must keep the old identity: backup settings, offline albums and caches are stored under it.
+    public func adoptingID(_ id: UUID) -> ServerAccount {
+        var copy = self
+        copy.id = id
+        return copy
+    }
+
     /// Active endpoint URL respecting the user's local-network preference.
     public var activeServerURL: URL {
         if preferLocalURL, let localServerURL {
@@ -101,14 +108,7 @@ public enum ServerURLNormalizer {
 
         var candidate = trimmed
         if !candidate.contains("://") {
-            let isLikelyLocal =
-                candidate.hasPrefix("localhost")
-                || candidate.hasPrefix("127.")
-                || candidate.hasPrefix("10.")
-                || candidate.hasPrefix("192.168.")
-                || candidate.hasPrefix("172.")
-                || candidate.contains(".local")
-            candidate = (isLikelyLocal ? "http://" : "https://") + candidate
+            candidate = (isLikelyLocal(candidate) ? "http://" : "https://") + candidate
         }
 
         // Trim trailing slashes and accidental `/api` suffix
@@ -133,12 +133,31 @@ public enum ServerURLNormalizer {
         }
         return url
     }
+
+    /// Private address ranges (and Tailscale's 100.64/10), single-label names and local-only suffixes. Anything
+    /// else gets https, so that a password is not sent in the clear by accident.
+    private static func isLikelyLocal(_ address: String) -> Bool {
+        // The same parser that later decides where requests go.
+        guard let parsed = URLComponents(string: "http://" + address)?.host?.lowercased() else { return false }
+        let host = parsed.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if host.contains(":") {
+            return host == "::1" || ["fc", "fd", "fe8", "fe9", "fea", "feb"].contains { host.hasPrefix($0) }
+        }
+        let octets = host.split(separator: ".", omittingEmptySubsequences: false).map { UInt8($0) }
+        if octets.count == 4, let a = octets[0], let b = octets[1], octets[2] != nil, octets[3] != nil {
+            return a == 10 || a == 127 || (a == 192 && b == 168)
+                || (a == 172 && (16...31).contains(b)) || (a == 100 && (64...127).contains(b))
+        }
+        return !host.contains(".")
+            || [".local", ".lan", ".internal", ".home.arpa"].contains { host.hasSuffix($0) }
+    }
 }
 
 public struct ServerVersion: Codable, Sendable, Equatable {
     public let major: Int
     public let minor: Int
     public let patch: Int
+    /// A number in current servers (`rc.2` -> `2`), text in older ones.
     public let prerelease: String?
 
     public init(major: Int, minor: Int, patch: Int, prerelease: String? = nil) {
@@ -146,6 +165,18 @@ public struct ServerVersion: Codable, Sendable, Equatable {
         self.minor = minor
         self.patch = patch
         self.prerelease = prerelease
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        major = try c.decode(Int.self, forKey: .major)
+        minor = try c.decode(Int.self, forKey: .minor)
+        patch = try c.decode(Int.self, forKey: .patch)
+        if let number = try? c.decode(Int.self, forKey: .prerelease) {
+            prerelease = "rc.\(number)"
+        } else {
+            prerelease = try? c.decode(String.self, forKey: .prerelease)
+        }
     }
 
     public var formatted: String {
@@ -247,6 +278,18 @@ public struct LoginResponse: Codable, Sendable, Equatable {
     public let profileImagePath: String?
     public let shouldChangePassword: Bool?
     public let isOnboarded: Bool?
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        accessToken = try c.decode(String.self, forKey: .accessToken)
+        userId = try c.decode(String.self, forKey: .userId)
+        userEmail = try c.decode(String.self, forKey: .userEmail)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        isAdmin = try c.decode(Bool.self, forKey: .isAdmin)
+        profileImagePath = try c.decodeIfPresent(String.self, forKey: .profileImagePath)
+        shouldChangePassword = try c.decodeIfPresent(Bool.self, forKey: .shouldChangePassword)
+        isOnboarded = try c.decodeIfPresent(Bool.self, forKey: .isOnboarded)
+    }
 }
 
 public struct UserProfile: Codable, Sendable, Equatable, Hashable, Identifiable {
@@ -258,6 +301,20 @@ public struct UserProfile: Codable, Sendable, Equatable, Hashable, Identifiable 
     public let isAdmin: Bool?
     public let quotaSizeInBytes: Int64?
     public let quotaUsageInBytes: Int64?
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        email = try c.decode(String.self, forKey: .email)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        profileImagePath = try c.decodeIfPresent(String.self, forKey: .profileImagePath)
+        avatarColor = try c.decodeIfPresent(String.self, forKey: .avatarColor)
+        isAdmin = try c.decodeIfPresent(Bool.self, forKey: .isAdmin)
+        quotaSizeInBytes = try c.decodeIfPresent(Int64.self, forKey: .quotaSizeInBytes)
+        quotaUsageInBytes = try c.decodeIfPresent(Int64.self, forKey: .quotaUsageInBytes)
+    }
+
+    public var displayName: String { name.isEmpty ? email : name }
 }
 
 public struct AssetStatistics: Codable, Sendable, Equatable {

@@ -7,6 +7,7 @@ struct SignInView: View {
     @Environment(\.dismiss) private var dismiss
 
     var isModal: Bool = false
+    var needsNewSession: Bool = false
 
     @State private var serverURLInput = ""
     @State private var localServerURLInput = ""
@@ -99,6 +100,14 @@ struct SignInView: View {
             }
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
+            .onAppear {
+                // Signing in again to a server that rejected the saved session.
+                if isModal, serverURLInput.isEmpty, let account = appState.activeAccount, appState.activeClient == nil || needsNewSession {
+                    serverURLInput = account.serverURL.absoluteString
+                    email = account.email
+                    authMode = account.authMethod
+                }
+            }
             .navigationTitle(isModal ? "Add Server" : "")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -394,8 +403,7 @@ struct SignInView: View {
 
             try appState.accountStore.addAccount(account, secret: secret, makeActive: true)
             Haptics.success()
-            appState.timelineReloadToken = UUID()
-            await appState.refreshActiveAccountMetadata()
+            appState.accountChanged()
             if isModal {
                 dismiss()
             }
@@ -430,8 +438,7 @@ struct SignInView: View {
             )
             try appState.accountStore.addAccount(account, secret: response.accessToken, makeActive: true)
             Haptics.success()
-            appState.timelineReloadToken = UUID()
-            await appState.refreshActiveAccountMetadata()
+            appState.accountChanged()
             if isModal {
                 dismiss()
             }

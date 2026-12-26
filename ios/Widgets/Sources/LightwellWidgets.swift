@@ -1,3 +1,4 @@
+import ImageIO
 import LightwellApple
 import LightwellCore
 import SwiftUI
@@ -11,6 +12,20 @@ struct LightwellPhotoEntry: TimelineEntry {
 }
 
 struct LightwellPhotoProvider: TimelineProvider {
+    /// Widgets may use about 30 MB in total. Six full previews are more than that and iOS then shows a blank widget.
+    private static func loadImage(at url: URL) -> UIImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 900,
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else { return nil }
+        return UIImage(cgImage: image)
+    }
+
     func placeholder(in context: Context) -> LightwellPhotoEntry {
         LightwellPhotoEntry(
             date: Date(),
@@ -27,8 +42,7 @@ struct LightwellPhotoProvider: TimelineProvider {
 
     func getSnapshot(in context: Context, completion: @escaping (LightwellPhotoEntry) -> Void) {
         if let first = WidgetSnapshotStore.loadSnapshots().first,
-           let data = try? Data(contentsOf: first.imageURL),
-           let img = UIImage(data: data)
+           let img = Self.loadImage(at: first.imageURL)
         {
             completion(LightwellPhotoEntry(date: Date(), snapshot: first.snapshot, image: img))
         } else {
@@ -50,8 +64,11 @@ struct LightwellPhotoProvider: TimelineProvider {
         var entries: [LightwellPhotoEntry] = []
         for (offset, item) in loaded.enumerated() {
             let entryDate = Calendar.current.date(byAdding: .hour, value: offset, to: now) ?? now
-            let img = (try? Data(contentsOf: item.imageURL)).flatMap { UIImage(data: $0) }
-            entries.append(LightwellPhotoEntry(date: entryDate, snapshot: item.snapshot, image: img))
+            entries.append(LightwellPhotoEntry(
+                date: entryDate,
+                snapshot: item.snapshot,
+                image: Self.loadImage(at: item.imageURL)
+            ))
         }
         completion(Timeline(entries: entries, policy: .atEnd))
     }

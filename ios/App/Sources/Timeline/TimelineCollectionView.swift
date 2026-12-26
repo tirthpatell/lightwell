@@ -16,7 +16,7 @@ struct TimelineCollectionView: UIViewControllerRepresentable {
     let revision: Int
     let isSelecting: Bool
     let selectedIDs: Set<String>
-    let onSelectItem: (Int, Int) -> Void
+    let onSelectItem: (String, Int) -> Void
     let onToggleSelection: (String) -> Void
     let onContextAction: (TimelineItem, TimelineContextAction) -> Void
     let onRefresh: () async -> Void
@@ -56,12 +56,16 @@ final class TimelineCollectionViewController: UIViewController,
     private var accountID: UUID
     private var client: ImmichClient
     private let imagePipeline: ImagePipeline
-    private let onSelectItem: (Int, Int) -> Void
+    private let onSelectItem: (String, Int) -> Void
     private let onToggleSelection: (String) -> Void
     private let onContextAction: (TimelineItem, TimelineContextAction) -> Void
     private let onRefresh: () async -> Void
 
     private var lastRevision: Int = -1
+    /// What the grid currently shows. The model can be ahead of it (its change is applied on the next view
+    /// update, or after pull-to-refresh), and mixing the two sends UIKit out of bounds.
+    private var buckets: [TimeBucketSummary] = []
+    private var layoutIndex = TimelineLayoutIndex(buckets: [])
     private var isSelecting: Bool = false
     private var selectedIDs: Set<String> = []
 
@@ -135,7 +139,7 @@ final class TimelineCollectionViewController: UIViewController,
         accountID: UUID,
         client: ImmichClient,
         imagePipeline: ImagePipeline,
-        onSelectItem: @escaping (Int, Int) -> Void,
+        onSelectItem: @escaping (String, Int) -> Void,
         onToggleSelection: @escaping (String) -> Void,
         onContextAction: @escaping (TimelineItem, TimelineContextAction) -> Void,
         onRefresh: @escaping () async -> Void
@@ -214,20 +218,37 @@ final class TimelineCollectionViewController: UIViewController,
             if isPullRefreshing || collectionView.refreshControl?.isRefreshing == true {
                 pendingReloadAfterRefresh = true
             } else {
-                UIView.performWithoutAnimation {
-                    collectionView.reloadData()
-                }
+                reload()
             }
         } else if selectionChanged {
-            updateVisibleSelectionStates()
+            reconfigureVisibleCells()
         }
     }
 
-    private func updateVisibleSelectionStates() {
+    private func reload() {
+        buckets = model.buckets
+        layoutIndex = model.layoutIndex
+        UIView.performWithoutAnimation {
+            collectionView.reloadData()
+        }
+    }
+
+    private func item(at indexPath: IndexPath) -> TimelineItem? {
+        guard buckets.indices.contains(indexPath.section) else { return nil }
+        return model.item(in: buckets[indexPath.section].timeBucket, at: indexPath.item)
+    }
+
+    private func ensureLoaded(section: Int) {
+        guard buckets.indices.contains(section) else { return }
+        let next = section + 1 < buckets.count ? buckets[section + 1].timeBucket : nil
+        model.ensureLoaded(buckets[section].timeBucket, next: next)
+    }
+
+    private func reconfigureVisibleCells() {
         let pixelSize = targetCellPixelSize()
         for indexPath in collectionView.indexPathsForVisibleItems {
             guard let cell = collectionView.cellForItem(at: indexPath) as? TimelinePhotoCell,
-                  let item = model.item(at: indexPath.section, item: indexPath.item)
+                  let item = item(at: indexPath)
             else { continue }
             cell.configure(
                 item: item,
@@ -292,9 +313,7 @@ final class TimelineCollectionViewController: UIViewController,
                 try? await Task.sleep(for: .milliseconds(320))
                 guard !Task.isCancelled, !self.isPullRefreshing else { return }
                 self.pendingReloadAfterRefresh = false
-                UIView.performWithoutAnimation {
-                    self.collectionView.reloadData()
-                }
+                self.reload()
             }
         }
     }
@@ -314,7 +333,6 @@ final class TimelineCollectionViewController: UIViewController,
     }
 
     @objc private func handleScrubberPan(_ recognizer: UIPanGestureRecognizer) {
-        let buckets = model.buckets
         guard !buckets.isEmpty else { return }
 
         let trackBounds = scrubberTrack.bounds
@@ -329,7 +347,7 @@ final class TimelineCollectionViewController: UIViewController,
             showScrubberPill(atY: locationY, progress: progress)
         case .changed:
             showScrubberPill(atY: locationY, progress: progress)
-            if let targetSection = model.layoutIndex.section(forScrubberProgress: progress) {
+            if let targetSection = layoutIndex.section(forScrubberProgress: progress) {
                 let targetYear = buckets[targetSection].year
                 if targetYear != lastScrubYear {
                     lastScrubYear = targetYear
@@ -345,7 +363,7 @@ final class TimelineCollectionViewController: UIViewController,
         case .ended, .cancelled, .failed:
             isFastScrubbing = false
             // Reload visible cells so full thumbnails fetch now that scrubbing stopped
-            collectionView.reloadItems(at: collectionView.indexPathsForVisibleItems)
+            reconfigureVisibleCells()
             scheduleHideScrubber()
         default:
             break
@@ -354,10 +372,8 @@ final class TimelineCollectionViewController: UIViewController,
 
     private func showScrubberPill(atY y: CGFloat, progress: Double) {
         hideScrubberTask?.cancel()
-        if let section = model.layoutIndex.section(forScrubberProgress: progress),
-           section < model.buckets.count
-        {
-            scrubberPill.text = "  \(model.buckets[section].shortScrubberLabel)  "
+        if let section = layoutIndex.section(forScrubberProgress: progress), buckets.indices.contains(section) {
+            scrubberPill.text = "  \(buckets[section].shortScrubberLabel)  "
         }
         scrubberPillTopConstraint?.constant = max(12, min(y, scrubberTrack.bounds.height - 32))
         UIView.animate(withDuration: 0.14) {
@@ -379,16 +395,15 @@ final class TimelineCollectionViewController: UIViewController,
     // MARK: - UIScrollViewDelegate
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard !isFastScrubbing, !isPullRefreshing, !model.buckets.isEmpty else { return }
+        guard !isFastScrubbing, !isPullRefreshing, !buckets.isEmpty else { return }
         // Ignore overscroll pull-down at the top so pull-to-refresh stays clean
         guard scrollView.contentOffset.y > -scrollView.adjustedContentInset.top + 8 else { return }
         if scrollView.isTracking || scrollView.isDecelerating {
             let maxOffset = max(scrollView.contentSize.height - scrollView.bounds.height, 1)
             let progress = min(max(Double(scrollView.contentOffset.y / maxOffset), 0), 1)
             let y = CGFloat(progress) * max(scrubberTrack.bounds.height - 32, 0)
-            if let topIndexPath = collectionView.indexPathsForVisibleItems.min() {
-                let bucket = model.buckets[topIndexPath.section]
-                scrubberPill.text = "  \(bucket.shortScrubberLabel)  "
+            if let section = collectionView.indexPathsForVisibleItems.min()?.section, buckets.indices.contains(section) {
+                scrubberPill.text = "  \(buckets[section].shortScrubberLabel)  "
                 scrubberPillTopConstraint?.constant = max(12, y)
                 if scrubberPill.alpha < 1 {
                     UIView.animate(withDuration: 0.15) { self.scrubberPill.alpha = 1 }
@@ -401,11 +416,11 @@ final class TimelineCollectionViewController: UIViewController,
     // MARK: - UICollectionViewDataSource
 
     func numberOfSections(in collectionView: UICollectionView) -> Int {
-        model.buckets.count
+        buckets.count
     }
 
     func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
-        model.buckets[section].count
+        buckets[section].count
     }
 
     func collectionView(
@@ -417,10 +432,10 @@ final class TimelineCollectionViewController: UIViewController,
             for: indexPath
         ) as! TimelinePhotoCell
 
-        model.ensureBucketLoaded(at: indexPath.section)
+        ensureLoaded(section: indexPath.section)
 
         let pixelSize = targetCellPixelSize()
-        if let item = model.item(at: indexPath.section, item: indexPath.item) {
+        if let item = item(at: indexPath) {
             cell.configure(
                 item: item,
                 accountID: accountID,
@@ -447,7 +462,7 @@ final class TimelineCollectionViewController: UIViewController,
             withReuseIdentifier: TimelineSectionHeaderView.reuseID,
             for: indexPath
         ) as! TimelineSectionHeaderView
-        let bucket = model.buckets[indexPath.section]
+        let bucket = buckets[indexPath.section]
         let subtitle = bucket.count == 1 ? "1 item" : "\(bucket.count) items"
         header.configure(title: bucket.sectionTitle, subtitle: subtitle)
         return header
@@ -457,12 +472,12 @@ final class TimelineCollectionViewController: UIViewController,
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         if isSelecting {
-            if let item = model.item(at: indexPath.section, item: indexPath.item) {
+            if let item = item(at: indexPath) {
                 Haptics.selection()
                 onToggleSelection(item.id)
             }
         } else {
-            onSelectItem(indexPath.section, indexPath.item)
+            onSelectItem(buckets[indexPath.section].timeBucket, indexPath.item)
         }
     }
 
@@ -471,8 +486,24 @@ final class TimelineCollectionViewController: UIViewController,
         contextMenuConfigurationForItemAt indexPath: IndexPath,
         point: CGPoint
     ) -> UIContextMenuConfiguration? {
-        guard !isSelecting, let item = model.item(at: indexPath.section, item: indexPath.item) else {
+        guard !isSelecting, let item = item(at: indexPath) else {
             return nil
+        }
+        if model.filter == .trash {
+            return UIContextMenuConfiguration(identifier: indexPath as any NSCopying, previewProvider: nil) { [weak self] _ in
+                UIMenu(children: [
+                    UIAction(title: "Restore", image: UIImage(systemName: "arrow.uturn.backward")) { _ in
+                        self?.onContextAction(item, .restore)
+                    },
+                    UIAction(
+                        title: "Delete Permanently…",
+                        image: UIImage(systemName: "trash.slash"),
+                        attributes: .destructive
+                    ) { _ in
+                        self?.onContextAction(item, .deletePermanently)
+                    },
+                ])
+            }
         }
         return UIContextMenuConfiguration(identifier: indexPath as any NSCopying, previewProvider: nil) { [weak self] _ in
             let favTitle = item.isFavorite ? "Remove from Favorites" : "Favorite"
@@ -506,14 +537,15 @@ final class TimelineCollectionViewController: UIViewController,
         let pixelSize = targetCellPixelSize()
         var keys: [ImagePipeline.RequestKey] = []
         for idx in indexPaths {
-            model.ensureBucketLoaded(at: idx.section)
-            if let item = model.item(at: idx.section, item: idx.item) {
+            ensureLoaded(section: idx.section)
+            if let item = item(at: idx) {
                 keys.append(
                     ImagePipeline.RequestKey(
                         accountID: accountID,
                         resourceID: item.id,
                         variant: .thumbnail,
-                        maxPixelSize: pixelSize
+                        maxPixelSize: pixelSize,
+                        isPrivate: item.visibility == .locked
                     )
                 )
             }
@@ -529,13 +561,14 @@ final class TimelineCollectionViewController: UIViewController,
         let pixelSize = targetCellPixelSize()
         var keys: [ImagePipeline.RequestKey] = []
         for idx in indexPaths {
-            if let item = model.item(at: idx.section, item: idx.item) {
+            if let item = item(at: idx) {
                 keys.append(
                     ImagePipeline.RequestKey(
                         accountID: accountID,
                         resourceID: item.id,
                         variant: .thumbnail,
-                        maxPixelSize: pixelSize
+                        maxPixelSize: pixelSize,
+                        isPrivate: item.visibility == .locked
                     )
                 )
             }
@@ -802,11 +835,13 @@ private final class TimelinePhotoCell: UICollectionViewCell {
             accountID: accountID,
             resourceID: item.id,
             variant: .thumbnail,
-            maxPixelSize: maxPixelSize
+            maxPixelSize: maxPixelSize,
+            isPrivate: item.visibility == .locked
         )
 
         if let cached = imagePipeline.cachedImage(for: key) {
             loadTask?.cancel()
+            loadTask = nil
             currentAssetID = item.id
             imageView.image = cached
             return
@@ -814,16 +849,18 @@ private final class TimelinePhotoCell: UICollectionViewCell {
 
         if currentAssetID != item.id {
             loadTask?.cancel()
+            loadTask = nil
             currentAssetID = item.id
             imageView.image = imagePipeline.thumbHashImage(for: item.thumbhash)
         }
 
-        guard !thumbHashOnly else { return }
+        guard !thumbHashOnly, loadTask == nil else { return }
 
         loadTask = Task { @MainActor [weak self] in
             do {
                 let image = try await imagePipeline.image(for: key, client: client)
                 guard !Task.isCancelled, let self, self.currentAssetID == item.id else { return }
+                self.loadTask = nil
                 UIView.transition(
                     with: self.imageView,
                     duration: 0.18,
@@ -832,7 +869,8 @@ private final class TimelinePhotoCell: UICollectionViewCell {
                     self.imageView.image = image
                 }
             } catch {
-                // Keep ThumbHash visible on cancellation or transient failure
+                // Keep ThumbHash visible; the next configure tries again
+                if !Task.isCancelled { self?.loadTask = nil }
             }
         }
     }

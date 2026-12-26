@@ -13,6 +13,7 @@ struct SimilarPhotosSheet: View {
 
     @State private var similarAssets: [Asset] = []
     @State private var isLoading = true
+    @State private var errorMessage: String?
 
     private let columns = [
         GridItem(.adaptive(minimum: 108, maximum: 160), spacing: 2)
@@ -28,7 +29,7 @@ struct SimilarPhotosSheet: View {
                     ContentUnavailableView(
                         "No Similar Photos",
                         systemImage: "sparkles.rectangle.stack",
-                        description: Text("No visually similar photos were found in your library.")
+                        description: Text(errorMessage ?? "No visually similar photos were found in your library.")
                     )
                 } else {
                     ScrollView {
@@ -74,8 +75,11 @@ struct SimilarPhotosSheet: View {
         guard let client = appState.activeClient else { return }
         isLoading = true
         defer { isLoading = false }
-        if let resp = try? await client.smartSearch(SmartSearchRequest(queryAssetId: sourceAssetID, size: 30)) {
-            similarAssets = resp.assets.items.filter { $0.id != sourceAssetID }
+        do {
+            let response = try await client.smartSearch(SmartSearchRequest(queryAssetId: sourceAssetID, size: 30))
+            similarAssets = response.assets.items.filter { $0.id != sourceAssetID }
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }
@@ -87,6 +91,7 @@ struct StackDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let stackID: String
+    let onSelect: ([TimelineItem], Int) -> Void
     let onUnstacked: () -> Void
 
     @State private var stack: PhotoStack?
@@ -103,9 +108,8 @@ struct StackDetailSheet: View {
                     List {
                         ForEach(Array(stack.assets.enumerated()), id: \.element.id) { idx, asset in
                             Button {
-                                let items = stack.assets.map { TimelineItem(asset: $0) }
-                                dismiss()
-                                appState.activeViewer = ViewerPresentation(items: items, initialIndex: idx)
+                                Haptics.selection()
+                                onSelect(stack.assets.map { TimelineItem(asset: $0) }, idx)
                             } label: {
                                 HStack(spacing: 12) {
                                     AsyncAssetImage(
@@ -167,7 +171,7 @@ struct StackDetailSheet: View {
                             onUnstacked()
                         } catch {
                             Haptics.error()
-                            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                            appState.showError(error)
                         }
                     }
                 }
@@ -325,6 +329,8 @@ struct LockedFolderScreen: View {
     private func lockNow() async {
         guard let client = appState.activeClient else { return }
         try? await client.lockSession()
+        await appState.imagePipeline.clearMemory()
+        MediaPlaybackFactory.removeExports()
         Haptics.lightImpact()
         withAnimation(.snappy) { isUnlocked = false }
     }

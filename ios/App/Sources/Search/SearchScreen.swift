@@ -18,6 +18,9 @@ struct SearchScreen: View {
     @State private var isSearching = false
     @State private var isLoadingMore = false
     @State private var hasSearched = false
+    @State private var errorMessage: String?
+    /// Changes with every new query, so a late page of the old one is not appended to the new results.
+    @State private var searchID = UUID()
 
     @State private var exploreCities: [Asset] = []
     @State private var cameraModels: [String] = []
@@ -484,9 +487,12 @@ struct SearchScreen: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if hasSearched && results.isEmpty {
                 ContentUnavailableView {
-                    Label("No Matching Photos", systemImage: "magnifyingglass")
+                    Label(
+                        errorMessage == nil ? "No Matching Photos" : "Search Failed",
+                        systemImage: errorMessage == nil ? "magnifyingglass" : "exclamationmark.triangle"
+                    )
                 } description: {
-                    Text("Try adjusting your search text or active filters.")
+                    Text(errorMessage ?? "Try adjusting your search text or active filters.")
                 } actions: {
                     if filters.hasAnyFilter {
                         Button("Clear Filters") {
@@ -555,6 +561,7 @@ struct SearchScreen: View {
 
     private func triggerSearch(immediate: Bool) {
         searchTask?.cancel()
+        searchID = UUID()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty && !filters.hasAnyFilter {
             results = []
@@ -583,11 +590,17 @@ struct SearchScreen: View {
 
     private func executeSearch(term: String, page: Int, append: Bool) async {
         guard let client = appState.activeClient else { return }
+        let id = searchID
         if !append { isSearching = true }
-        defer { if !append { isSearching = false } }
+        defer { if !append, id == searchID { isSearching = false } }
 
-        let takenAfterISO = filters.useTakenAfter ? ImmichDateParser.iso8601String(from: filters.takenAfter) : nil
-        let takenBeforeISO = filters.useTakenBefore ? ImmichDateParser.iso8601String(from: filters.takenBefore) : nil
+        // The pickers offer whole days: from the start of the first to the end of the last.
+        let calendar = Calendar.current
+        let takenAfterISO = filters.useTakenAfter
+            ? ImmichDateParser.iso8601String(from: calendar.startOfDay(for: filters.takenAfter))
+            : nil
+        let dayAfterLast = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: filters.takenBefore))
+        let takenBeforeISO = filters.useTakenBefore ? dayAfterLast.map(ImmichDateParser.iso8601String(from:)) : nil
         let visibility: AssetVisibility? = filters.archivedOnly ? .archive : nil
         let personIDs = filters.selectedPersonIDs.isEmpty ? nil : Array(filters.selectedPersonIDs)
         let albumIDs = filters.selectedAlbumIDs.isEmpty ? nil : Array(filters.selectedAlbumIDs)
@@ -649,9 +662,11 @@ struct SearchScreen: View {
                 )
             }
 
-            if !Task.isCancelled {
+            if !Task.isCancelled, id == searchID {
+                errorMessage = nil
                 if append {
-                    results.append(contentsOf: response.assets.items)
+                    let known = Set(results.map(\.id))
+                    results.append(contentsOf: response.assets.items.filter { !known.contains($0.id) })
                 } else {
                     results = response.assets.items
                 }
@@ -660,10 +675,14 @@ struct SearchScreen: View {
                 hasSearched = true
             }
         } catch {
-            if !Task.isCancelled && !append {
+            guard !Task.isCancelled, id == searchID else { return }
+            if append {
+                appState.showError(error)
+            } else {
                 results = []
                 hasNextPage = false
                 hasSearched = true
+                errorMessage = error.localizedDescription
             }
         }
     }

@@ -9,6 +9,8 @@ public enum ImmichError: Error, LocalizedError, Sendable, Equatable {
     case serverError(statusCode: Int, message: String?)
     case decodingFailed(String)
     case networkError(String)
+    /// The server refused the request and explained why in words meant for people (wrong password, wrong PIN).
+    case rejected(String)
 
     public var errorDescription: String? {
         switch self {
@@ -31,6 +33,8 @@ public enum ImmichError: Error, LocalizedError, Sendable, Equatable {
             return "Could not read server data: \(detail)"
         case .networkError(let detail):
             return "Network error: \(detail)"
+        case .rejected(let message):
+            return message
         }
     }
 }
@@ -58,39 +62,158 @@ public struct ImmichCredentials: Sendable, Equatable {
 /// Abstract HTTP transport so `ImmichClient` is unit-testable without live network calls.
 public protocol HTTPTransport: Sendable {
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse)
+    /// Sends the file as the request body without loading it into memory.
+    func upload(for request: URLRequest, fromFile fileURL: URL) async throws -> (Data, HTTPURLResponse)
+    /// Downloads the response body into a temporary file the caller must move or delete.
+    func download(for request: URLRequest) async throws -> (URL, HTTPURLResponse)
+}
+
+extension HTTPTransport {
+    public func upload(for request: URLRequest, fromFile fileURL: URL) async throws -> (Data, HTTPURLResponse) {
+        var req = request
+        req.httpBody = try Data(contentsOf: fileURL)
+        return try await data(for: req)
+    }
+
+    public func download(for request: URLRequest) async throws -> (URL, HTTPURLResponse) {
+        let (data, response) = try await data(for: request)
+        let url = FileManager.default.temporaryDirectory.appending(path: "download-\(UUID().uuidString)")
+        try data.write(to: url)
+        return (url, response)
+    }
 }
 
 public struct URLSessionTransport: HTTPTransport {
+    /// No cookies: Immich's login cookie would otherwise override the API key or token of a second account
+    /// on the same host. No URL cache: `ImagePipeline` has its own, and a stale entry would hide saved edits.
+    public static let sharedSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
     private let session: URLSession
 
-    public init(session: URLSession = .shared) {
+    public init(session: URLSession = URLSessionTransport.sharedSession) {
         self.session = session
     }
 
     public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try await perform {
+            #if canImport(FoundationNetworking)
+            try await session.data(for: request)
+            #else
+            try await session.data(for: request, delegate: RedirectAuthorizer(request))
+            #endif
+        }
+    }
+
+    public func upload(for request: URLRequest, fromFile fileURL: URL) async throws -> (Data, HTTPURLResponse) {
+        try await perform {
+            #if canImport(FoundationNetworking)
+            try await session.upload(for: request, fromFile: fileURL)
+            #else
+            try await session.upload(for: request, fromFile: fileURL, delegate: RedirectAuthorizer(request))
+            #endif
+        }
+    }
+
+    public func download(for request: URLRequest) async throws -> (URL, HTTPURLResponse) {
+        try await perform {
+            #if canImport(FoundationNetworking)
+            try await session.download(for: request)
+            #else
+            try await session.download(for: request, delegate: RedirectAuthorizer(request))
+            #endif
+        }
+    }
+
+    private func perform<Body>(_ work: () async throws -> (Body, URLResponse)) async throws -> (Body, HTTPURLResponse) {
         do {
-            let (data, response) = try await session.data(for: request)
+            let (body, response) = try await work()
             guard let http = response as? HTTPURLResponse else {
                 throw ImmichError.invalidResponse
             }
-            return (data, http)
+            return (body, http)
         } catch let err as ImmichError {
             throw err
         } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
             throw ImmichError.networkError(error.localizedDescription)
         }
     }
 }
 
+#if !canImport(FoundationNetworking)
+/// Decides which redirects keep the sign-in. URLSession always drops `Authorization` and always forwards
+/// `x-api-key`, even to another server.
+private final class RedirectAuthorizer: NSObject, URLSessionTaskDelegate, Sendable {
+    private let original: URLRequest
+
+    init(_ request: URLRequest) {
+        original = request
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        var next = request
+        let isTrusted = original.url.flatMap { from in request.url?.mayReceiveCredentials(of: from) } ?? false
+        for header in ["Authorization", "x-api-key"] {
+            next.setValue(isTrusted ? original.value(forHTTPHeaderField: header) : nil, forHTTPHeaderField: header)
+        }
+        return next
+    }
+}
+#endif
+
+extension URL {
+    /// Same origin, or the same host upgraded from http to https.
+    func mayReceiveCredentials(of original: URL) -> Bool {
+        guard let host = host()?.lowercased(), host == original.host()?.lowercased() else { return false }
+        let (scheme, oldScheme) = (scheme?.lowercased(), original.scheme?.lowercased())
+        if scheme == "https", oldScheme == "http" { return true }
+        func port(_ url: URL) -> Int { url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80) }
+        return scheme == oldScheme && port(self) == port(original)
+    }
+}
+
+/// Immich sends `message` as text or as a list, and v4 adds validation details in `errors`.
 private struct ServerErrorEnvelope: Decodable {
     let message: String?
-    let error: String?
+
+    private struct Detail: Decodable { let message: String? }
+    private enum CodingKeys: String, CodingKey { case message, errors }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        var parts: [String] = []
+        if let text = try? c.decode(String.self, forKey: .message) {
+            parts = [text]
+        } else if let list = try? c.decode([String].self, forKey: .message) {
+            parts = list
+        }
+        if let details = try? c.decode([Detail].self, forKey: .errors) {
+            let messages = details.compactMap(\.message)
+            if !messages.isEmpty { parts = messages }
+        }
+        message = parts.isEmpty ? nil : parts.joined(separator: ", ")
+    }
 }
 
 /// Strict Swift 6 actor encapsulating the Immich REST API.
 public actor ImmichClient {
-    public let baseURL: URL
-    public let credentials: ImmichCredentials?
+    nonisolated public let baseURL: URL
+    nonisolated public let credentials: ImmichCredentials?
     private let transport: any HTTPTransport
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
@@ -121,15 +244,26 @@ public actor ImmichClient {
         return components.url ?? base
     }
 
-    nonisolated public func thumbnailURL(assetID: String, size: AssetMediaSize = .thumbnail) -> URL {
+    nonisolated public func thumbnailURL(
+        assetID: String,
+        size: AssetMediaSize = .thumbnail,
+        edited: Bool = true
+    ) -> URL {
         apiURL(
             path: "assets/\(assetID)/thumbnail",
-            queryItems: [URLQueryItem(name: "size", value: size.rawValue)]
+            queryItems: [
+                URLQueryItem(name: "size", value: size.rawValue),
+                URLQueryItem(name: "edited", value: edited ? "true" : "false"),
+            ]
         )
     }
 
-    nonisolated public func originalURL(assetID: String) -> URL {
-        apiURL(path: "assets/\(assetID)/original")
+    /// `edited` returns the cropped or rotated version when the asset has edits (the server default is the untouched file).
+    nonisolated public func originalURL(assetID: String, edited: Bool = false) -> URL {
+        apiURL(
+            path: "assets/\(assetID)/original",
+            queryItems: edited ? [URLQueryItem(name: "edited", value: "true")] : []
+        )
     }
 
     nonisolated public func videoPlaybackURL(assetID: String) -> URL {
@@ -293,11 +427,20 @@ public actor ImmichClient {
     }
 
     public func updateAsset(id: String, update: UpdateAssetRequest) async throws -> Asset {
-        try await request("PUT", path: "assets/\(id)", body: update)
+        try await withUpdateMethod { try await request($0, path: "assets/\(id)", body: update) }
     }
 
     public func updateAssets(_ update: BulkUpdateAssetsRequest) async throws {
-        try await requestVoid("PUT", path: "assets", body: update)
+        try await withUpdateMethod { try await requestVoid($0, path: "assets", body: update) }
+    }
+
+    /// Immich v3 updates assets and people with `PUT`; v4 documents `PATCH` and only keeps `PUT` as an alias.
+    private func withUpdateMethod<T>(_ send: (String) async throws -> T) async throws -> T {
+        do {
+            return try await send("PUT")
+        } catch ImmichError.notFound {
+            return try await send("PATCH")
+        }
     }
 
     public func deleteAssets(ids: [String], force: Bool = false) async throws {
@@ -319,51 +462,33 @@ public actor ImmichClient {
         return data
     }
 
+    /// Streams a file to disk instead of memory (originals and videos can be several gigabytes).
+    public func downloadFile(url: URL, to destination: URL) async throws {
+        let (temporary, response) = try await transport.download(for: authorizedRequest(for: url))
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        guard (200..<300).contains(response.statusCode) else {
+            try validateStatus(response, data: (try? Data(contentsOf: temporary)) ?? Data())
+            return
+        }
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.moveItem(at: temporary, to: destination)
+    }
+
     // MARK: - Upload & Deduplication
 
     public func checkBulkUpload(items: [BulkUploadCheckItem]) async throws -> BulkUploadCheckResponse {
         try await request("POST", path: "assets/bulk-upload-check", body: BulkUploadCheckRequest(assets: items))
     }
 
-    public func uploadAsset(
-        data fileData: Data,
-        filename: String,
-        mimeType: String,
-        createdAt: Date,
-        modifiedAt: Date,
-        sha1Hex: String? = nil,
-        isFavorite: Bool = false
-    ) async throws -> UploadAssetResponse {
-        let boundary = "Lightwell-\(UUID().uuidString)"
-        var body = Data()
-
-        func appendField(_ name: String, _ value: String) {
-            body.append("--\(boundary)\r\n".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
-            body.append("\(value)\r\n".data(using: .utf8)!)
-        }
-
-        appendField("fileCreatedAt", ImmichDateParser.iso8601String(from: createdAt))
-        appendField("fileModifiedAt", ImmichDateParser.iso8601String(from: modifiedAt))
-        appendField("filename", filename)
-        appendField("isFavorite", isFavorite ? "true" : "false")
-        appendField("visibility", "timeline")
-
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"assetData\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: \(mimeType)\r\n\r\n".data(using: .utf8)!)
-        body.append(fileData)
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
-
+    /// Uploads a multipart body prepared by `UploadBodyWriter`.
+    public func uploadAsset(_ upload: PreparedUpload) async throws -> UploadAssetResponse {
         var req = authorizedRequest(for: apiURL(path: "assets"), method: "POST")
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 300
+        req.setValue("multipart/form-data; boundary=\(upload.boundary)", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let sha1Hex {
-            req.setValue(sha1Hex, forHTTPHeaderField: "x-immich-checksum")
-        }
-        req.httpBody = body
+        req.setValue(upload.sha1Hex, forHTTPHeaderField: "x-immich-checksum")
 
-        let (respData, response) = try await transport.data(for: req)
+        let (respData, response) = try await transport.upload(for: req, fromFile: upload.bodyURL)
         try validateStatus(response, data: respData)
         do {
             return try decoder.decode(UploadAssetResponse.self, from: respData)
@@ -524,7 +649,13 @@ public actor ImmichClient {
     }
 
     public func fetchMemories() async throws -> [Memory] {
-        try await request("GET", path: "memories")
+        // The server compares the viewer's wall-clock time, written as if it were UTC.
+        let wallClock = Date().addingTimeInterval(TimeInterval(TimeZone.current.secondsFromGMT()))
+        return try await request(
+            "GET",
+            path: "memories",
+            queryItems: [URLQueryItem(name: "for", value: ImmichDateParser.iso8601String(from: wallClock))]
+        )
     }
 
     public func fetchMapMarkers(isFavorite: Bool? = nil) async throws -> [MapMarker] {
@@ -549,11 +680,12 @@ public actor ImmichClient {
         try await requestVoid("DELETE", path: "shared-links/\(id)")
     }
 
-    nonisolated public func publicShareURL(for link: SharedLink) -> URL {
+    /// `publicBaseURL` must be an address other people can reach, never the local-network one.
+    public static func publicShareURL(for link: SharedLink, publicBaseURL: URL) -> URL {
         if let slug = link.slug, !slug.isEmpty {
-            return baseURL.appending(path: "s").appending(path: slug)
+            return publicBaseURL.appending(path: "s").appending(path: slug)
         }
-        return baseURL.appending(path: "share").appending(path: link.key)
+        return publicBaseURL.appending(path: "share").appending(path: link.key)
     }
 
     // MARK: - Album Activities & Comments
@@ -613,7 +745,7 @@ public actor ImmichClient {
     }
 
     public func updatePerson(id: String, payload: UpdatePersonRequest) async throws -> Person {
-        try await request("PUT", path: "people/\(id)", body: payload)
+        try await withUpdateMethod { try await request($0, path: "people/\(id)", body: payload) }
     }
 
     public func fetchRandomAssets(size: Int = 8) async throws -> [Asset] {
@@ -705,6 +837,10 @@ public actor ImmichClient {
         case 200..<300:
             return
         case 401:
+            let message = (try? decoder.decode(ServerErrorEnvelope.self, from: data))?.message
+            if let message, credentials == nil || message.localizedCaseInsensitiveContains("elevated") {
+                throw ImmichError.rejected(message)
+            }
             throw ImmichError.unauthorized
         case 403:
             throw ImmichError.forbidden

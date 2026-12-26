@@ -1,5 +1,6 @@
 import LightwellApple
 import LightwellCore
+import Photos
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -9,7 +10,6 @@ struct UploadSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var pickerItems: [PhotosPickerItem] = []
-    @State private var isPreparingSelection = false
 
     var body: some View {
         NavigationStack {
@@ -37,17 +37,7 @@ struct UploadSheet: View {
                         }
                         .padding(.vertical, 6)
                     }
-                    .disabled(appState.uploadService.isUploading || isPreparingSelection)
-                }
-
-                if isPreparingSelection {
-                    Section {
-                        HStack(spacing: 12) {
-                            ProgressView()
-                            Text("Preparing selected items…")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    .disabled(appState.uploadService.isUploading)
                 }
 
                 if !appState.uploadService.items.isEmpty {
@@ -97,10 +87,7 @@ struct UploadSheet: View {
     @ViewBuilder
     private func statusIcon(for state: UploadQueueItem.State) -> some View {
         switch state {
-        case .queued:
-            Image(systemName: "clock")
-                .foregroundStyle(.secondary)
-        case .checking, .uploading:
+        case .preparing, .uploading:
             ProgressView()
                 .controlSize(.small)
         case .uploaded:
@@ -116,10 +103,9 @@ struct UploadSheet: View {
     }
 
     private func statusSubtitle(for item: UploadQueueItem) -> String {
-        let size = ByteCountFormatter.string(fromByteCount: Int64(item.byteCount), countStyle: .file)
+        let size = ByteCountFormatter.string(fromByteCount: item.byteCount, countStyle: .file)
         switch item.state {
-        case .queued: return "Queued • \(size)"
-        case .checking: return "Checking duplicates • \(size)"
+        case .preparing: return "Waiting…"
         case .uploading: return "Uploading • \(size)"
         case .uploaded: return "Uploaded • \(size)"
         case .duplicate: return "Already on server • \(size)"
@@ -129,25 +115,59 @@ struct UploadSheet: View {
 
     private func handleSelectedItems(_ items: [PhotosPickerItem]) async {
         guard let client = appState.activeClient else { return }
-        isPreparingSelection = true
-        var payloads: [(data: Data, filename: String, mimeType: String, createdAt: Date)] = []
-
-        for (index, item) in items.enumerated() {
-            if let data = try? await item.loadTransferable(type: Data.self) {
-                let utType = item.supportedContentTypes.first
-                let ext = utType?.preferredFilenameExtension ?? "jpg"
-                let mime = PhotoUploadService.mimeType(for: utType)
-                let name = "IMG_\(Int(Date().timeIntervalSince1970))_\(index + 1).\(ext)"
-                payloads.append((data: data, filename: name, mimeType: mime, createdAt: Date()))
-            }
-        }
         pickerItems = []
-        isPreparingSelection = false
-
-        let uploaded = await appState.uploadService.upload(payloads: payloads, using: client)
+        let loaders = items.map { item in
+            { @Sendable () async throws -> PickedMediaFile in try await PickedFile.load(item) }
+        }
+        let uploaded = await appState.uploadService.upload(loaders, using: client)
         if uploaded > 0 {
             appState.notifyLibraryChanged()
             appState.showToast("Uploaded \(uploaded) item\(uploaded == 1 ? "" : "s")")
         }
+    }
+}
+
+/// Receives a picked item as a file, so long videos do not have to fit in memory and names are kept.
+struct PickedFile: Transferable {
+    static let folder = FileManager.default.temporaryDirectory
+        .appending(path: "LightwellPicked", directoryHint: .isDirectory)
+
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { try PickedFile(copying: $0.file) }
+        FileRepresentation(importedContentType: .image) { try PickedFile(copying: $0.file) }
+    }
+
+    /// The system deletes its file as soon as the import closure returns.
+    private init(copying source: URL) throws {
+        try FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
+        url = Self.folder.appending(path: "\(UUID().uuidString)-\(source.lastPathComponent)")
+        try FileManager.default.copyItem(at: source, to: url)
+    }
+
+    static func load(_ item: PhotosPickerItem) async throws -> PickedMediaFile {
+        guard let file = try await item.loadTransferable(type: PickedFile.self) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        // Known when the user has given access to the library; the server prefers the date inside the file anyway.
+        let asset = item.itemIdentifier.flatMap {
+            PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined
+                ? nil
+                : PHAsset.fetchAssets(withLocalIdentifiers: [$0], options: nil).firstObject
+        }
+        let created = asset?.creationDate
+            ?? (try? file.url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+            ?? Date()
+        let isVideo = item.supportedContentTypes.contains { $0.conforms(to: .movie) }
+        return PickedMediaFile(
+            url: file.url,
+            metadata: UploadMetadata(
+                filename: String(file.url.lastPathComponent.dropFirst(37)),
+                mimeType: MediaFileUploader.mimeType(forExtension: file.url.pathExtension, isVideo: isVideo),
+                createdAt: created,
+                modifiedAt: asset?.modificationDate ?? created
+            )
+        )
     }
 }

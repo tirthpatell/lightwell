@@ -8,6 +8,7 @@ import SwiftUI
 struct BackupSettingsView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
 
     var isModal: Bool = true
 
@@ -16,7 +17,7 @@ struct BackupSettingsView: View {
             List {
                 statusHeaderSection
 
-                if hasLibraryAccess {
+                if backup.hasLibraryAccess {
                     actionsSection
                     settingsSection
                     albumsSection
@@ -33,18 +34,22 @@ struct BackupSettingsView: View {
                     }
                 }
             }
-            .onAppear {
-                appState.backupService.bind(accountID: appState.activeAccount?.id)
+            .task {
+                backup.bind(accountID: appState.activeAccount?.id)
+                await backup.reloadLocalAlbums()
+            }
+            // iOS suspends the app when the screen locks, which would stop a long backup.
+            .onChange(of: backup.isBackingUp, initial: true) { _, isRunning in
+                UIApplication.shared.isIdleTimerDisabled = isRunning
+            }
+            .onDisappear {
+                UIApplication.shared.isIdleTimerDisabled = false
             }
         }
     }
 
     private var backup: PhotoLibraryBackupService {
         appState.backupService
-    }
-
-    private var hasLibraryAccess: Bool {
-        backup.authorizationStatus == .authorized || backup.authorizationStatus == .limited
     }
 
     private var statusHeaderSection: some View {
@@ -110,9 +115,14 @@ struct BackupSettingsView: View {
                     .foregroundStyle(.secondary)
                 Button {
                     Haptics.lightImpact()
-                    Task { await backup.requestLibraryAccess() }
+                    if backup.authorizationStatus == .notDetermined {
+                        Task { await backup.requestLibraryAccess() }
+                    } else if let url = URL(string: UIApplication.openSettingsURLString) {
+                        // iOS asks only once; after that the switch is in Settings.
+                        openURL(url)
+                    }
                 } label: {
-                    Text("Allow Photo Library Access")
+                    Text(backup.authorizationStatus == .notDetermined ? "Allow Photo Library Access" : "Open Settings")
                         .fontWeight(.semibold)
                         .frame(maxWidth: .infinity)
                 }
@@ -141,8 +151,8 @@ struct BackupSettingsView: View {
                             Haptics.success()
                             appState.notifyLibraryChanged()
                             appState.showToast("Backed up \(uploaded) item\(uploaded == 1 ? "" : "s")")
-                        } else {
-                            Haptics.success()
+                        } else if backup.failedCount > 0 {
+                            Haptics.error()
                         }
                     }
                 } label: {
@@ -174,13 +184,14 @@ struct BackupSettingsView: View {
     }
 
     private var settingsSection: some View {
-        Section("Options") {
+        Section {
             Toggle("Automatic Backup", isOn: Binding(
                 get: { backup.configuration.isEnabled },
                 set: { next in
                     Haptics.selection()
                     backup.configuration.isEnabled = next
                     backup.saveConfiguration()
+                    if next { appState.becameActive() }
                 }
             ))
 
@@ -210,6 +221,10 @@ struct BackupSettingsView: View {
                     backup.saveConfiguration()
                 }
             ))
+        } header: {
+            Text("Options")
+        } footer: {
+            Text("Automatic Backup runs whenever you open Lightwell. Background Sync adds short runs that iOS schedules in between; keep the app open for a first or large backup.")
         }
     }
 
@@ -264,7 +279,7 @@ struct BackupSettingsView: View {
         if backup.isBackingUp {
             return max(0.08, backup.progress)
         }
-        if hasLibraryAccess && backup.summary.totalOnDevice > 0 {
+        if backup.hasLibraryAccess && backup.summary.totalOnDevice > 0 {
             return Double(backup.summary.alreadyBackedUp) / Double(backup.summary.totalOnDevice)
         }
         return 0.0
@@ -272,7 +287,7 @@ struct BackupSettingsView: View {
 
     private var ringColor: Color {
         if backup.isBackingUp || backup.isScanning { return .accentColor }
-        if !hasLibraryAccess { return .accentColor }
+        if !backup.hasLibraryAccess { return .accentColor }
         if backup.summary.pendingUpload > 0 { return .orange }
         if backup.summary.totalOnDevice > 0 { return .green }
         return .accentColor
@@ -281,7 +296,7 @@ struct BackupSettingsView: View {
     private var ringSymbol: String {
         if backup.isBackingUp { return "arrow.up" }
         if backup.isScanning { return "magnifyingglass" }
-        if !hasLibraryAccess { return "icloud.and.arrow.up" }
+        if !backup.hasLibraryAccess { return "icloud.and.arrow.up" }
         if backup.summary.totalOnDevice > 0 && backup.summary.pendingUpload == 0 { return "checkmark" }
         return "icloud.and.arrow.up"
     }

@@ -12,9 +12,12 @@ struct AsyncAssetImage: View {
     let thumbhash: String?
     let maxPixelSize: Int
     var contentMode: ContentMode = .fill
+    /// For photos in the Locked Folder: never written to disk.
+    var isPrivate = false
 
     @State private var loadedImage: UIImage?
     @State private var placeholderImage: UIImage?
+    @State private var shownTaskID: String?
 
     var body: some View {
         Group {
@@ -51,6 +54,12 @@ struct AsyncAssetImage: View {
     }
 
     private func load() async {
+        // A reused view must not keep showing the previous photo while the new one loads.
+        if shownTaskID != taskID {
+            shownTaskID = taskID
+            loadedImage = nil
+            placeholderImage = nil
+        }
         guard let account = appState.activeAccount,
               let client = appState.activeClient
         else { return }
@@ -59,7 +68,8 @@ struct AsyncAssetImage: View {
             accountID: account.id,
             resourceID: resourceID,
             variant: variant,
-            maxPixelSize: maxPixelSize
+            maxPixelSize: maxPixelSize,
+            isPrivate: isPrivate
         )
 
         if let cached = appState.imagePipeline.cachedImage(for: key) {

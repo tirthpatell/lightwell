@@ -1,4 +1,3 @@
-import CryptoKit
 import LightwellApple
 import LightwellCore
 import SwiftUI
@@ -32,14 +31,6 @@ final class ShareViewController: UIViewController {
         ])
         host.didMove(toParent: self)
     }
-}
-
-private struct LoadedSharedMedia: Sendable {
-    let data: Data
-    let filename: String
-    let mimeType: String
-    let createdAt: Date
-    let modifiedAt: Date
 }
 
 private struct ShareUploadSheetView: View {
@@ -125,7 +116,7 @@ private struct ShareUploadSheetView: View {
     }
 
     private func runUpload() async {
-        accountStore.reloadFromSharedStorage()
+        UploadBodyWriter.removeLeftovers()
         guard let account = accountStore.activeAccount else {
             errorMessage = "Open Lightwell once to sync your signed-in account, then try sharing again."
             isFinished = true
@@ -150,21 +141,12 @@ private struct ShareUploadSheetView: View {
         var firstFailureReason: String?
         for (index, item) in providers.enumerated() {
             statusText = "Uploading \(index + 1) of \(providers.count) to \(account.hostDisplayName)…"
-            if let loaded = await loadMediaData(from: item.provider, type: item.type, index: index) {
-                let sha1 = Insecure.SHA1.hash(data: loaded.data).map { String(format: "%02x", $0) }.joined()
+            if let file = await SharedMediaLoader.load(item, index: index) {
+                defer { try? FileManager.default.removeItem(at: file.url) }
                 do {
-                    let resp = try await client.uploadAsset(
-                        data: loaded.data,
-                        filename: loaded.filename,
-                        mimeType: loaded.mimeType,
-                        createdAt: loaded.createdAt,
-                        modifiedAt: loaded.modifiedAt,
-                        sha1Hex: sha1
-                    )
-                    if resp.status == "duplicate" {
-                        duplicateCount += 1
-                    } else {
-                        uploadedCount += 1
+                    switch try await MediaFileUploader.upload(fileURL: file.url, metadata: file.metadata, using: client) {
+                    case .duplicate: duplicateCount += 1
+                    case .uploaded: uploadedCount += 1
                     }
                 } catch {
                     failedCount += 1
@@ -194,182 +176,105 @@ private struct ShareUploadSheetView: View {
         isFinished = true
     }
 
-    private func collectMediaProviders() -> [(provider: NSItemProvider, type: UTType)] {
+    private func collectMediaProviders() -> [SharedItem] {
         guard let items = extensionContext?.inputItems as? [NSExtensionItem] else { return [] }
-        var list: [(NSItemProvider, UTType)] = []
+        var list: [SharedItem] = []
         for item in items {
             for provider in item.attachments ?? [] {
                 if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
-                    list.append((provider, .movie))
+                    list.append(SharedItem(provider: provider, type: .movie))
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                    list.append((provider, .image))
+                    list.append(SharedItem(provider: provider, type: .image))
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                    list.append((provider, .fileURL))
+                    list.append(SharedItem(provider: provider, type: .fileURL))
                 }
             }
         }
         return list
     }
+}
 
-    private func loadMediaData(
-        from provider: NSItemProvider,
-        type: UTType,
-        index: Int
-    ) async -> LoadedSharedMedia? {
+/// Item providers may be used from any thread but are not marked so.
+private struct SharedItem: @unchecked Sendable {
+    let provider: NSItemProvider
+    let type: UTType
+}
+
+/// Turns shared items into files. Extensions are killed at about 120 MB, so nothing is loaded into memory,
+/// and the item providers call back on their own queues, so none of this may be tied to the main actor.
+private enum SharedMediaLoader {
+    static func load(_ item: SharedItem, index: Int) async -> PickedMediaFile? {
+        let (provider, type) = (item.provider, item.type)
         if type == .fileURL {
-            return await loadViaFileURLItem(from: provider, index: index)
+            return await loadFileURL(provider, index: index)
         }
-        if let fromFile = await loadViaFileRepresentation(from: provider, type: type, index: index) {
-            return fromFile
+        if let file = await loadFile(provider, type: type, index: index) {
+            return file
         }
-        if let fromData = await loadViaDataRepresentation(from: provider, type: type, index: index) {
-            return fromData
-        }
-        if type == .image {
-            return await loadViaUIImage(from: provider, index: index)
-        }
-        return nil
+        // Screenshots shared from the editor exist only as an image object.
+        return type == .image ? await loadImageObject(provider, index: index) : nil
     }
 
-    private func loadViaFileURLItem(
-        from provider: NSItemProvider,
-        index: Int
-    ) async -> LoadedSharedMedia? {
+    private static func loadFile(_ provider: NSItemProvider, type: UTType, index: Int) async -> PickedMediaFile? {
         await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                let resolvedURL: URL?
-                if let url = item as? URL {
-                    resolvedURL = url
-                } else if let data = item as? Data {
-                    resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
-                } else {
-                    resolvedURL = nil
-                }
-                guard let url = resolvedURL else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-
-                let ext = url.pathExtension
-                let utType = UTType(filenameExtension: ext)
-                guard let utType, utType.conforms(to: .image) || utType.conforms(to: .movie),
-                      let data = try? Data(contentsOf: url), !data.isEmpty
-                else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-                let created = (attrs?[.creationDate] as? Date) ?? Date()
-                let modified = (attrs?[.modificationDate] as? Date) ?? created
-                let name = url.lastPathComponent.isEmpty
-                    ? "Shared_\(Int(Date().timeIntervalSince1970))_\(index).\(ext)"
-                    : url.lastPathComponent
-                let mime = utType.preferredMIMEType ?? (utType.conforms(to: .movie) ? "video/mp4" : "image/jpeg")
-
-                continuation.resume(
-                    returning: LoadedSharedMedia(
-                        data: data,
-                        filename: name,
-                        mimeType: mime,
-                        createdAt: created,
-                        modifiedAt: modified
-                    )
-                )
+            _ = provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { @Sendable url, _ in
+                continuation.resume(returning: url.flatMap { copy($0, isVideo: type == .movie, index: index) })
             }
         }
     }
 
-    private func loadViaFileRepresentation(
-        from provider: NSItemProvider,
-        type: UTType,
-        index: Int
-    ) async -> LoadedSharedMedia? {
-        await withCheckedContinuation { continuation in
-            provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, _ in
-                guard let url, let data = try? Data(contentsOf: url), !data.isEmpty else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-                let created = (attrs?[.creationDate] as? Date) ?? Date()
-                let modified = (attrs?[.modificationDate] as? Date) ?? created
-
-                let fallbackExt = (type == .movie) ? "mp4" : "jpg"
-                let ext = url.pathExtension.isEmpty ? fallbackExt : url.pathExtension
-                let name = url.lastPathComponent.isEmpty
-                    ? "Shared_\(Int(Date().timeIntervalSince1970))_\(index).\(ext)"
-                    : url.lastPathComponent
-                let mime = UTType(filenameExtension: ext)?.preferredMIMEType
-                    ?? (type == .movie ? "video/mp4" : "image/jpeg")
-
-                continuation.resume(
-                    returning: LoadedSharedMedia(
-                        data: data,
-                        filename: name,
-                        mimeType: mime,
-                        createdAt: created,
-                        modifiedAt: modified
-                    )
-                )
+    private static func loadFileURL(_ provider: NSItemProvider, index: Int) async -> PickedMediaFile? {
+        let url: URL? = await withCheckedContinuation { continuation in
+            _ = provider.loadObject(ofClass: URL.self) { @Sendable url, _ in
+                continuation.resume(returning: url)
             }
         }
+        guard let url, let type = UTType(filenameExtension: url.pathExtension),
+              type.conforms(to: .image) || type.conforms(to: .movie)
+        else { return nil }
+        let isScoped = url.startAccessingSecurityScopedResource()
+        defer { if isScoped { url.stopAccessingSecurityScopedResource() } }
+        return copy(url, isVideo: type.conforms(to: .movie), index: index)
     }
 
-    private func loadViaDataRepresentation(
-        from provider: NSItemProvider,
-        type: UTType,
-        index: Int
-    ) async -> LoadedSharedMedia? {
-        guard type != .fileURL else { return nil }
-        return await withCheckedContinuation { continuation in
-            provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
-                guard let data, !data.isEmpty else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let ext = (type == .movie) ? "mp4" : "jpg"
-                let mime = (type == .movie) ? "video/mp4" : "image/jpeg"
-                let now = Date()
-                continuation.resume(
-                    returning: LoadedSharedMedia(
-                        data: data,
-                        filename: "Shared_\(Int(now.timeIntervalSince1970))_\(index).\(ext)",
-                        mimeType: mime,
-                        createdAt: now,
-                        modifiedAt: now
-                    )
-                )
-            }
-        }
-    }
-
-    private func loadViaUIImage(
-        from provider: NSItemProvider,
-        index: Int
-    ) async -> LoadedSharedMedia? {
+    private static func loadImageObject(_ provider: NSItemProvider, index: Int) async -> PickedMediaFile? {
         guard provider.canLoadObject(ofClass: UIImage.self) else { return nil }
-        return await withCheckedContinuation { continuation in
-            _ = provider.loadObject(ofClass: UIImage.self) { object, _ in
-                guard let image = object as? UIImage,
-                      let data = image.jpegData(compressionQuality: 0.92),
-                      !data.isEmpty
-                else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let now = Date()
-                continuation.resume(
-                    returning: LoadedSharedMedia(
-                        data: data,
-                        filename: "Shared_\(Int(now.timeIntervalSince1970))_\(index).jpg",
-                        mimeType: "image/jpeg",
-                        createdAt: now,
-                        modifiedAt: now
-                    )
-                )
+        let data: Data? = await withCheckedContinuation { continuation in
+            _ = provider.loadObject(ofClass: UIImage.self) { @Sendable object, _ in
+                continuation.resume(returning: (object as? UIImage)?.jpegData(compressionQuality: 0.92))
             }
         }
+        guard let data, let url = try? newFileURL(extension: "jpg"), (try? data.write(to: url)) != nil else { return nil }
+        return describe(url, name: "", isVideo: false, index: index)
+    }
+
+    /// The system removes its file when the callback returns.
+    private static func copy(_ source: URL, isVideo: Bool, index: Int) -> PickedMediaFile? {
+        let fallback = isVideo ? "mp4" : "jpg"
+        let ext = source.pathExtension.isEmpty ? fallback : source.pathExtension
+        guard let url = try? newFileURL(extension: ext),
+              (try? FileManager.default.copyItem(at: source, to: url)) != nil
+        else { return nil }
+        return describe(url, name: source.lastPathComponent, isVideo: isVideo, index: index)
+    }
+
+    private static func newFileURL(extension ext: String) throws -> URL {
+        FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).\(ext)")
+    }
+
+    private static func describe(_ url: URL, name: String, isVideo: Bool, index: Int) -> PickedMediaFile {
+        let values = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+        let created = values?.creationDate ?? Date()
+        return PickedMediaFile(
+            url: url,
+            metadata: UploadMetadata(
+                filename: name.isEmpty
+                    ? "Shared_\(Int(created.timeIntervalSince1970))_\(index).\(url.pathExtension)"
+                    : name,
+                mimeType: MediaFileUploader.mimeType(forExtension: url.pathExtension, isVideo: isVideo),
+                createdAt: created,
+                modifiedAt: values?.contentModificationDate ?? created
+            )
+        )
     }
 }

@@ -37,6 +37,7 @@ struct RootNavigationView: View {
 
     @State private var compactSelection: CompactTab = .photos
     @State private var sidebarSelection: SidebarTab? = .photos
+    @State private var overlays = OverlayWindows()
 
     var body: some View {
         @Bindable var state = appState
@@ -46,45 +47,49 @@ struct RootNavigationView: View {
                 SignInView(isModal: false)
             } else if horizontalSizeClass == .regular {
                 iPadShell
+                    .id(appState.activeAccount?.id)
             } else {
                 iPhoneShell
+                    .id(appState.activeAccount?.id)
             }
 
-            if let toast = appState.toast {
-                HStack(spacing: 8) {
-                    if let icon = toast.systemImage {
-                        Image(systemName: icon)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    Text(toast.message)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 10)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
-                .padding(.bottom, 76)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
+            // Covers the first frames after launch; the lock itself is a window above everything.
             if appState.activeAccount != nil && appState.biometricLock.isLocked {
-                BiometricLockOverlay()
-                    .transition(.opacity)
-                    .zIndex(100)
+                Color(.systemBackground)
+                    .ignoresSafeArea()
             }
         }
+        .background(WindowSceneReader { scene in
+            overlays.attach(to: scene)
+            updateLock(phase: scenePhase)
+        })
         .task(id: appState.activeAccount?.id) {
             await appState.refreshActiveAccountMetadata()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background {
+            switch phase {
+            case .background:
                 appState.biometricLock.lockIfEnabled()
-            } else if phase == .active, appState.biometricLock.isLocked {
-                Task { await appState.biometricLock.unlock() }
+                appState.enteredBackground()
+            case .active:
+                Task { await appState.biometricLock.unlockOnActivation() }
+                appState.becameActive()
+            default:
+                break
             }
+            updateLock(phase: phase)
+        }
+        .onChange(of: appState.biometricLock.isLocked) { updateLock(phase: scenePhase) }
+        .onChange(of: appState.activeAccount?.id) { updateLock(phase: scenePhase) }
+        .onChange(of: appState.toast) { overlays.toastChanged(appState: appState) }
+        .alert("Signed Out", isPresented: $state.isSessionExpired) {
+            Button("Sign In") {
+                appState.needsNewSession = true
+                appState.isAddServerSheetPresented = true
+            }
+            Button("Not Now", role: .cancel) {}
+        } message: {
+            Text("\(appState.activeAccount?.hostDisplayName ?? "Your server") no longer accepts this sign-in. Your settings are kept.")
         }
         .onOpenURL { url in
             appState.handleDeepLink(url)
@@ -96,8 +101,8 @@ struct RootNavigationView: View {
         .sheet(isPresented: $state.isAccountSheetPresented) {
             AccountSettingsSheet()
         }
-        .sheet(isPresented: $state.isAddServerSheetPresented) {
-            SignInView(isModal: true)
+        .sheet(isPresented: $state.isAddServerSheetPresented, onDismiss: { appState.needsNewSession = false }) {
+            SignInView(isModal: true, needsNewSession: appState.needsNewSession)
         }
         .sheet(isPresented: $state.isUploadSheetPresented) {
             UploadSheet()
@@ -105,6 +110,13 @@ struct RootNavigationView: View {
         .sheet(isPresented: $state.isBackupSheetPresented) {
             BackupSettingsView(isModal: true)
         }
+    }
+
+    /// Also covers the app while it is inactive, so the app switcher never shows photos.
+    private func updateLock(phase: ScenePhase) {
+        let lock = appState.biometricLock
+        let isCovered = lock.isLocked || (lock.isEnabled && phase != .active)
+        overlays.setLockVisible(appState.activeAccount != nil && isCovered, appState: appState)
     }
 
     // MARK: - iPhone 3-Tab Shell
@@ -240,45 +252,5 @@ struct RootNavigationView: View {
             }
         }
         .tabViewStyle(.sidebarAdaptable)
-    }
-}
-
-private struct BiometricLockOverlay: View {
-    @Environment(AppState.self) private var appState
-
-    var body: some View {
-        ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .ignoresSafeArea()
-
-            VStack(spacing: 20) {
-                LightwellEmblem(size: 72)
-                    .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
-
-                VStack(spacing: 6) {
-                    Text("Lightwell Locked")
-                        .font(.title2.bold())
-                    Text("Authenticate to view your photo library.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-
-                Button {
-                    Task { await appState.biometricLock.unlock() }
-                } label: {
-                    Label(
-                        "Unlock with \(appState.biometricLock.biometryDisplayName)",
-                        systemImage: appState.biometricLock.biometrySystemImage
-                    )
-                    .fontWeight(.semibold)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 6)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-            }
-            .padding(32)
-        }
     }
 }

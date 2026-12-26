@@ -22,10 +22,14 @@ final class TimelineModel {
     /// Incremented whenever buckets or loaded payloads change so the UIKit grid updates cleanly.
     private(set) var revision: Int = 0
 
-    private var inFlightBuckets: Set<String> = []
-    private var activeAccountID: UUID?
-    private var activeClient: ImmichClient?
-    private var diskCache: TimelineDiskCache?
+    @ObservationIgnored private var inFlightBuckets: Set<String> = []
+    /// Loaded before the last refresh: still shown, but fetched again when scrolled to.
+    @ObservationIgnored private var staleBuckets: Set<String> = []
+    /// Keeps an unreachable server from being asked again for every cell.
+    @ObservationIgnored private var retryAfter: [String: Date] = [:]
+    @ObservationIgnored private var activeAccountID: UUID?
+    @ObservationIgnored private var activeClient: ImmichClient?
+    @ObservationIgnored private var diskCache: TimelineDiskCache?
 
     init(filter: TimelineFilter) {
         self.filter = filter
@@ -46,6 +50,8 @@ final class TimelineModel {
             payloads = [:]
             layoutIndex = TimelineLayoutIndex(buckets: [])
             inFlightBuckets = []
+            staleBuckets = []
+            retryAfter = [:]
             selectedIDs = []
             isSelecting = false
             revision += 1
@@ -63,18 +69,22 @@ final class TimelineModel {
 
         // 1. Instant cold-start paint from SQLite mirror
         if buckets.isEmpty, let cachedBuckets = await cache.loadBucketList(accountID: accountID, filter: filter) {
-            buckets = cachedBuckets
-            layoutIndex = TimelineLayoutIndex(buckets: cachedBuckets)
+            var cachedPayloads: [String: TimeBucketPayload] = [:]
             for summary in cachedBuckets.prefix(3) {
-                if let cachedPayload = await cache.loadBucketPayload(
+                cachedPayloads[summary.timeBucket] = await cache.loadBucketPayload(
                     timeBucket: summary.timeBucket,
                     accountID: accountID,
                     filter: filter
-                ) {
-                    payloads[summary.timeBucket] = cachedPayload
-                }
+                )
             }
-            revision += 1
+            // Every await is a chance for the account to change or another load to finish first.
+            guard activeAccountID == accountID else { return }
+            if buckets.isEmpty {
+                buckets = cachedBuckets
+                payloads = cachedPayloads
+                layoutIndex = TimelineLayoutIndex(buckets: cachedBuckets)
+                revision += 1
+            }
         }
 
         guard forceNetwork else { return }
@@ -86,7 +96,6 @@ final class TimelineModel {
 
         do {
             let freshBuckets = try await client.fetchTimeBuckets(filter: filter)
-            await cache.saveBucketList(freshBuckets, accountID: accountID, filter: filter)
 
             // Fetch first 3 bucket payloads concurrently BEFORE mutating UI state so
             // pull-to-refresh applies all changes in one atomic reload (or zero if unchanged).
@@ -94,8 +103,8 @@ final class TimelineModel {
             var fetchedPayloads: [String: TimeBucketPayload] = [:]
             await withTaskGroup(of: (String, TimeBucketPayload?).self) { group in
                 for key in topBucketKeys {
-                    group.addTask {
-                        let payload = try? await client.fetchTimeBucket(timeBucket: key, filter: self.filter)
+                    group.addTask { [filter] in
+                        let payload = try? await client.fetchTimeBucket(timeBucket: key, filter: filter)
                         return (key, payload)
                     }
                 }
@@ -105,6 +114,14 @@ final class TimelineModel {
                     }
                 }
             }
+
+            guard activeAccountID == accountID, !Task.isCancelled else { return }
+
+            // A month whose count changed has photos that are gone or new; its old list would show the wrong ones.
+            let counts = Dictionary(freshBuckets.map { ($0.timeBucket, $0.count) }, uniquingKeysWith: { $1 })
+            payloads = payloads.filter { counts[$0.key] == $0.value.count }
+            staleBuckets = Set(payloads.keys).subtracting(fetchedPayloads.keys)
+            retryAfter = [:]
 
             var didChange = (buckets != freshBuckets)
             if didChange {
@@ -116,47 +133,49 @@ final class TimelineModel {
                     payloads[key] = payload
                     didChange = true
                 }
-                await cache.saveBucketPayload(payload, timeBucket: key, accountID: accountID, filter: filter)
             }
             if didChange {
                 revision += 1
             }
+
+            await cache.saveBucketList(freshBuckets, accountID: accountID, filter: filter)
+            await cache.removeBucketPayloads(notIn: Set(counts.keys), accountID: accountID, filter: filter)
+            for (key, payload) in fetchedPayloads {
+                await cache.saveBucketPayload(payload, timeBucket: key, accountID: accountID, filter: filter)
+            }
         } catch {
-            if buckets.isEmpty {
+            if buckets.isEmpty, activeAccountID == accountID, !(error is CancellationError) {
                 errorMessage = error.localizedDescription
             }
         }
     }
 
-    func ensureBucketLoaded(at section: Int) {
-        guard section >= 0 && section < buckets.count else { return }
-        let bucketKey = buckets[section].timeBucket
-        if payloads[bucketKey] == nil {
-            Task { await loadBucket(bucketKey, forceRefresh: false) }
-        }
-        // Prefetch immediate neighbor section
-        if section + 1 < buckets.count {
-            let nextKey = buckets[section + 1].timeBucket
-            if payloads[nextKey] == nil {
-                Task { await loadBucket(nextKey, forceRefresh: false) }
-            }
+    /// Loads a month and the one below it.
+    func ensureLoaded(_ timeBucket: String, next: String?) {
+        for key in [timeBucket, next].compactMap({ $0 }) where needsLoading(key) {
+            Task { await loadBucket(key) }
         }
     }
 
-    func loadBucket(_ timeBucket: String, forceRefresh: Bool = false) async {
+    private func needsLoading(_ key: String) -> Bool {
+        guard payloads[key] == nil || staleBuckets.contains(key), !inFlightBuckets.contains(key) else { return false }
+        return retryAfter[key].map { $0 < Date() } ?? true
+    }
+
+    private func loadBucket(_ timeBucket: String) async {
         guard let accountID = activeAccountID,
               let client = activeClient,
-              let cache = diskCache
+              let cache = diskCache,
+              needsLoading(timeBucket)
         else { return }
-
-        if !forceRefresh, payloads[timeBucket] != nil { return }
-        if inFlightBuckets.contains(timeBucket) { return }
         inFlightBuckets.insert(timeBucket)
-        defer { inFlightBuckets.remove(timeBucket) }
+        defer { if activeAccountID == accountID { inFlightBuckets.remove(timeBucket) } }
 
-        if !forceRefresh,
+        func expectedCount() -> Int? { buckets.first { $0.timeBucket == timeBucket }?.count }
+
+        if payloads[timeBucket] == nil,
            let cached = await cache.loadBucketPayload(timeBucket: timeBucket, accountID: accountID, filter: filter),
-           payloads[timeBucket] != cached
+           activeAccountID == accountID, payloads[timeBucket] == nil, cached.count == expectedCount()
         {
             payloads[timeBucket] = cached
             revision += 1
@@ -164,40 +183,34 @@ final class TimelineModel {
 
         do {
             let payload = try await client.fetchTimeBucket(timeBucket: timeBucket, filter: filter)
+            guard activeAccountID == accountID, expectedCount() != nil else { return }
+            staleBuckets.remove(timeBucket)
             if payloads[timeBucket] != payload {
                 payloads[timeBucket] = payload
                 revision += 1
             }
             await cache.saveBucketPayload(payload, timeBucket: timeBucket, accountID: accountID, filter: filter)
         } catch {
-            // Retain cached payload if network revalidation fails
+            // Keep showing what is cached.
+            if activeAccountID == accountID { retryAfter[timeBucket] = Date().addingTimeInterval(5) }
         }
     }
 
-    func item(at section: Int, item: Int) -> TimelineItem? {
-        guard section >= 0 && section < buckets.count else { return nil }
-        let key = buckets[section].timeBucket
-        return payloads[key]?.item(at: item)
+    func item(in timeBucket: String, at index: Int) -> TimelineItem? {
+        payloads[timeBucket]?.item(at: index)
     }
 
     /// Flattens currently loaded buckets around the tapped item so horizontal paging in the viewer is instant.
-    func viewerContext(startingAt section: Int, item index: Int) -> ViewerPresentation? {
-        guard let target = item(at: section, item: index) else { return nil }
+    func viewerContext(startingAt timeBucket: String, item index: Int) -> ViewerPresentation? {
+        guard let target = item(in: timeBucket, at: index) else { return nil }
         var flattened: [TimelineItem] = []
         var targetFlatIndex = 0
-        for s in 0..<buckets.count {
-            let key = buckets[s].timeBucket
-            guard let payload = payloads[key] else { continue }
-            for i in 0..<payload.count {
-                if let entry = payload.item(at: i) {
-                    if entry.id == target.id {
-                        targetFlatIndex = flattened.count
-                    }
-                    flattened.append(entry)
-                }
-            }
+        for bucket in buckets {
+            guard let payload = payloads[bucket.timeBucket] else { continue }
+            if bucket.timeBucket == timeBucket { targetFlatIndex = flattened.count + index }
+            flattened.append(contentsOf: (0..<payload.count).compactMap(payload.item(at:)))
         }
-        guard !flattened.isEmpty else { return nil }
+        guard flattened.indices.contains(targetFlatIndex), flattened[targetFlatIndex].id == target.id else { return nil }
         return ViewerPresentation(items: flattened, initialIndex: targetFlatIndex)
     }
 
@@ -216,29 +229,59 @@ final class TimelineModel {
 
     func setFavorite(_ isFavorite: Bool, for ids: [String]) async throws {
         guard let client = activeClient, !ids.isEmpty else { return }
-        let idSet = Set(ids)
-        for (key, payload) in payloads {
-            payloads[key] = payload.updatingFavorite(isFavorite, for: idSet)
+        applyFavorite(isFavorite, ids: ids)
+        do {
+            try await client.updateAssets(BulkUpdateAssetsRequest(ids: ids, isFavorite: isFavorite))
+        } catch {
+            applyFavorite(!isFavorite, ids: ids)
+            throw error
         }
+        if filter == .favorites, !isFavorite { removeLocally(ids) }
+    }
+
+    private func applyFavorite(_ isFavorite: Bool, ids: [String]) {
+        let idSet = Set(ids)
+        payloads = payloads.mapValues { $0.updatingFavorite(isFavorite, for: idSet) }
         revision += 1
-        try await client.updateAssets(BulkUpdateAssetsRequest(ids: ids, isFavorite: isFavorite))
+    }
+
+    /// Takes items out of the grid right away; the refresh that follows confirms it.
+    private func removeLocally(_ ids: [String]) {
+        let idSet = Set(ids)
+        var counts: [String: Int] = [:]
+        for (key, payload) in payloads {
+            let remaining = payload.removing(idSet)
+            guard remaining.count != payload.count else { continue }
+            payloads[key] = remaining.count > 0 ? remaining : nil
+            counts[key] = remaining.count
+        }
+        guard !counts.isEmpty else { return }
+        buckets = buckets.compactMap { bucket in
+            guard let count = counts[bucket.timeBucket] else { return bucket }
+            return count > 0 ? TimeBucketSummary(timeBucket: bucket.timeBucket, count: count) : nil
+        }
+        layoutIndex = TimelineLayoutIndex(buckets: buckets)
+        revision += 1
     }
 
     func setVisibility(_ visibility: AssetVisibility, for ids: [String]) async throws {
         guard let client = activeClient, !ids.isEmpty else { return }
         try await client.updateAssets(BulkUpdateAssetsRequest(ids: ids, visibility: visibility))
-        await load(forceNetwork: true)
+        if [.timeline, .timelineWithPartners, .archive].contains(filter) { removeLocally(ids) }
+        await load()
     }
 
     func deleteAssets(ids: [String], force: Bool = false) async throws {
         guard let client = activeClient, !ids.isEmpty else { return }
         try await client.deleteAssets(ids: ids, force: force)
-        await load(forceNetwork: true)
+        removeLocally(ids)
+        await load()
     }
 
     func restoreAssets(ids: [String]) async throws {
         guard let client = activeClient, !ids.isEmpty else { return }
         _ = try await client.restoreAssets(ids: ids)
+        removeLocally(ids)
         await load(forceNetwork: true)
     }
 }

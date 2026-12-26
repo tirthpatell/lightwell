@@ -40,7 +40,7 @@ struct AccountSettingsSheet: View {
             }
             .task {
                 cacheBytes = await appState.imagePipeline.diskCacheByteCount()
-                await appState.refreshActiveAccountMetadata()
+                await appState.refreshCounts()
             }
             .confirmationDialog(
                 "Clear Cached Thumbnails?",
@@ -56,7 +56,7 @@ struct AccountSettingsSheet: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Thumbnails and previews will be re-downloaded on demand from your Immich server.")
+                Text("Thumbnails and previews will be downloaded again when needed. Offline albums are kept.")
             }
             .confirmationDialog(
                 "Sign Out of \(accountToRemove?.hostDisplayName ?? "Server")?",
@@ -163,6 +163,10 @@ struct AccountSettingsSheet: View {
                         updated.localServerURL = nil
                     } else if let parsed = try? ServerURLNormalizer.normalize(trimmed) {
                         updated.localServerURL = parsed
+                    } else {
+                        Haptics.error()
+                        appState.showError(ImmichError.invalidServerURL(trimmed))
+                        return
                     }
                     appState.accountStore.updateAccount(updated)
                     Haptics.success()
@@ -264,7 +268,11 @@ struct AccountSettingsSheet: View {
                 get: { appState.biometricLock.isEnabled },
                 set: { next in
                     Haptics.selection()
-                    appState.biometricLock.isEnabled = next
+                    Task {
+                        if await !appState.biometricLock.setEnabled(next), !appState.biometricLock.isAvailable {
+                            appState.showToast("Set up a device passcode to use the lock", icon: "lock.slash")
+                        }
+                    }
                 }
             )) {
                 Label(
@@ -336,7 +344,7 @@ struct AccountSettingsSheet: View {
 
     private var aboutSection: some View {
         Section {
-            LabeledContent("App", value: "Lightwell 1.0")
+            LabeledContent("App", value: "Lightwell \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
             LabeledContent("License", value: "Apache 2.0")
         } header: {
             Text("About")

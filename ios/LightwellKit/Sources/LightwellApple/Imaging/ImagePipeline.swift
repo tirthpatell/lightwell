@@ -8,7 +8,8 @@ import UIKit
 /// Unified image loading pipeline for Lightwell:
 /// 1. Decoded in-memory `NSCache` (costed by decoded pixel bytes)
 /// 2. Account-namespaced disk cache (`Library/Caches/Lightwell/Images/<accountID>/`)
-/// 3. Authenticated network download via `ImmichClient` with in-flight request coalescing
+///    and the permanent copies of offline albums (`Application Support/Lightwell/Offline/<accountID>/`)
+/// 3. Authenticated network download via `ImmichClient`, shared between requests and cancelled when nobody waits
 /// 4. Off-main-thread ImageIO downsampling (native WebP, HEIC, JPEG, PNG support)
 public actor ImagePipeline {
     public struct RequestKey: Hashable, Sendable {
@@ -16,6 +17,8 @@ public actor ImagePipeline {
         public let resourceID: String
         public let variant: Variant
         public let maxPixelSize: Int
+        /// Kept in memory only. For the Locked Folder, whose photos must not end up on disk.
+        public let isPrivate: Bool
 
         public enum Variant: String, Hashable, Sendable {
             case thumbnail
@@ -26,7 +29,14 @@ public actor ImagePipeline {
             case userAvatar
         }
 
-        public init(accountID: UUID, resourceID: String, variant: Variant, maxPixelSize: Int) {
+        public init(
+            accountID: UUID,
+            resourceID: String,
+            variant: Variant,
+            maxPixelSize: Int,
+            isPrivate: Bool = false
+        ) {
+            self.isPrivate = isPrivate
             self.accountID = accountID
             self.resourceID = resourceID
             self.variant = variant
@@ -53,9 +63,18 @@ public actor ImagePipeline {
 
     private let memoryCache: SendableCache
     private let thumbHashCache: SendableCache
+    private struct Flight {
+        let id = UUID()
+        let task: Task<UIImage, any Error>
+        var waiters = 0
+    }
+
     private let diskRootURL: URL
-    private var inFlight: [RequestKey: Task<UIImage, any Error>] = [:]
+    private let offlineRootURL: URL
+    private var inFlight: [RequestKey: Flight] = [:]
     private var prefetchTasks: [RequestKey: Task<Void, Never>] = [:]
+    /// Signed out since launch. Account ids are never used twice.
+    private var removedAccounts: Set<UUID> = []
 
     public init(memoryLimitBytes: Int = 180 * 1024 * 1024) {
         self.memoryCache = SendableCache(totalCostLimit: memoryLimitBytes)
@@ -66,6 +85,9 @@ public actor ImagePipeline {
             .appending(path: "Lightwell", directoryHint: .isDirectory)
             .appending(path: "Images", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: diskRootURL, withIntermediateDirectories: true)
+        self.offlineRootURL = URL.applicationSupportDirectory
+            .appending(path: "Lightwell", directoryHint: .isDirectory)
+            .appending(path: "Offline", directoryHint: .isDirectory)
     }
 
     // MARK: - Synchronous Fast Paths (Main-thread safe)
@@ -100,43 +122,60 @@ public actor ImagePipeline {
             return hit
         }
 
-        if let existing = inFlight[key] {
-            return try await existing.value
+        // No suspension between joining and awaiting, so a flight always knows its waiters.
+        var flight = inFlight[key] ?? Flight(task: startLoading(key, client: client))
+        flight.waiters += 1
+        inFlight[key] = flight
+        let (id, task) = (flight.id, flight.task)
+
+        let result = await withTaskCancellationHandler {
+            await task.result
+        } onCancel: {
+            Task { await self.leave(key, flight: id) }
         }
+        if inFlight[key]?.id == id { inFlight[key] = nil }
+        let image = try result.get()
+        let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+        memoryCache.cache.setObject(image, forKey: key.memoryKey, cost: max(cost, 1))
+        return image
+    }
 
-        let task = Task<UIImage, any Error> { [diskRootURL] in
+    private func startLoading(_ key: RequestKey, client: ImmichClient) -> Task<UIImage, any Error> {
+        Task.detached(priority: .userInitiated) { [diskRootURL, offlineRootURL] in
             let fileURL = Self.diskURL(root: diskRootURL, key: key)
-
-            if let diskData = try? Data(contentsOf: fileURL),
-               let decoded = Self.downsample(data: diskData, maxPixelSize: key.maxPixelSize)
-            {
-                return decoded
+            for url in [Self.diskURL(root: offlineRootURL, key: key), fileURL] {
+                if let data = try? Data(contentsOf: url),
+                   let decoded = Self.downsample(data: data, maxPixelSize: key.maxPixelSize)
+                {
+                    return decoded
+                }
             }
 
-            let remoteURL = Self.endpointURL(for: key, client: client)
-            let data = try await client.fetchData(url: remoteURL)
-
-            // Write original bytes to account-namespaced disk cache
-            let dir = fileURL.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: fileURL, options: .atomic)
-
+            let data = try await client.fetchData(url: Self.endpointURL(for: key, client: client))
             guard let decoded = Self.downsample(data: data, maxPixelSize: key.maxPixelSize) else {
                 throw ImmichError.decodingFailed("Unable to decode image bytes")
             }
+            if !key.isPrivate { await self.saveToDisk(data, at: fileURL) }
             return decoded
         }
+    }
 
-        inFlight[key] = task
-        do {
-            let image = try await task.value
+    /// On the actor, so it cannot run in the middle of `clearAccountCache` or `invalidateAsset`. Both cancel the
+    /// download first: files they delete must not come back.
+    private func saveToDisk(_ data: Data, at fileURL: URL) {
+        guard !Task.isCancelled else { return }
+        try? FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? data.write(to: fileURL, options: .atomic)
+    }
+
+    private func cancelLoads(where matches: (RequestKey) -> Bool) {
+        cancelPrefetch(keys: prefetchTasks.keys.filter(matches))
+        for (key, flight) in inFlight where matches(key) {
+            flight.task.cancel()
             inFlight[key] = nil
-            let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
-            memoryCache.cache.setObject(image, forKey: key.memoryKey, cost: max(cost, 1))
-            return image
-        } catch {
-            inFlight[key] = nil
-            throw error
         }
     }
 
@@ -156,6 +195,60 @@ public actor ImagePipeline {
             prefetchTasks[key]?.cancel()
             prefetchTasks[key] = nil
         }
+    }
+
+    /// Leaves a download; the last one out cancels it, so fast scrolling does not queue up hundreds.
+    private func leave(_ key: RequestKey, flight id: UUID) {
+        guard var flight = inFlight[key], flight.id == id else { return }
+        flight.waiters -= 1
+        if flight.waiters <= 0 {
+            flight.task.cancel()
+            inFlight[key] = nil
+        } else {
+            inFlight[key] = flight
+        }
+    }
+
+    // MARK: - Offline Albums
+
+    /// Keeps a permanent copy of the bytes, reusing the cached ones.
+    public func storeOffline(
+        _ assetID: String,
+        variant: RequestKey.Variant,
+        accountID: UUID,
+        client: ImmichClient
+    ) async throws {
+        let key = RequestKey(accountID: accountID, resourceID: assetID, variant: variant, maxPixelSize: 0)
+        let destination = Self.diskURL(root: offlineRootURL, key: key)
+        guard !FileManager.default.fileExists(atPath: destination.path) else { return }
+        let cached = Self.diskURL(root: diskRootURL, key: key)
+        let data: Data
+        if let existing = try? Data(contentsOf: cached) {
+            data = existing
+        } else {
+            data = try await client.fetchData(url: Self.endpointURL(for: key, client: client))
+        }
+        guard !removedAccounts.contains(accountID) else { throw CancellationError() }
+        try createOfflineDirectory(destination.deletingLastPathComponent())
+        try data.write(to: destination, options: .atomic)
+    }
+
+    public func removeOffline(_ assetIDs: some Sequence<String> & Sendable, accountID: UUID) {
+        for assetID in assetIDs {
+            for variant in [RequestKey.Variant.thumbnail, .preview] {
+                let key = RequestKey(accountID: accountID, resourceID: assetID, variant: variant, maxPixelSize: 0)
+                try? FileManager.default.removeItem(at: Self.diskURL(root: offlineRootURL, key: key))
+            }
+        }
+    }
+
+    private func createOfflineDirectory(_ directory: URL) throws {
+        guard !FileManager.default.fileExists(atPath: directory.path) else { return }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var root = offlineRootURL
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? root.setResourceValues(values)
     }
 
     private func removePrefetchHandle(for key: RequestKey) {
@@ -183,6 +276,30 @@ public actor ImagePipeline {
         return total
     }
 
+    /// Deletes the oldest files once the cache outgrows `limit`.
+    public func trimDiskCache(limit: Int64 = 1_500_000_000) {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentAccessDateKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: diskRootURL,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        var files: [(url: URL, size: Int64, used: Date)] = []
+        var total: Int64 = 0
+        for case let url as URL in enumerator {
+            guard let values = try? url.resourceValues(forKeys: keys), let size = values.fileSize else { continue }
+            files.append((url, Int64(size), values.contentAccessDate ?? .distantPast))
+            total += Int64(size)
+        }
+        guard total > limit else { return }
+        for file in files.sorted(by: { $0.used < $1.used }) {
+            try? FileManager.default.removeItem(at: file.url)
+            total -= file.size
+            if total <= limit * 4 / 5 { break }
+        }
+    }
+
+    /// Leaves the copies of offline albums alone.
     public func clearAllCaches() {
         memoryCache.cache.removeAllObjects()
         thumbHashCache.cache.removeAllObjects()
@@ -190,19 +307,42 @@ public actor ImagePipeline {
         try? FileManager.default.createDirectory(at: diskRootURL, withIntermediateDirectories: true)
     }
 
-    public func clearAccountCache(_ accountID: UUID) {
+    public func clearMemory() {
         memoryCache.cache.removeAllObjects()
-        let accountDir = diskRootURL.appending(path: accountID.uuidString, directoryHint: .isDirectory)
-        try? FileManager.default.removeItem(at: accountDir)
+    }
+
+    public func clearAccountCache(_ accountID: UUID) {
+        removedAccounts.insert(accountID)
+        cancelLoads { $0.accountID == accountID }
+        memoryCache.cache.removeAllObjects()
+        for root in [diskRootURL, offlineRootURL] {
+            try? FileManager.default.removeItem(
+                at: root.appending(path: accountID.uuidString, directoryHint: .isDirectory)
+            )
+        }
     }
 
     public func invalidateAsset(_ assetID: String, accountID: UUID) {
+        cancelLoads { $0.accountID == accountID && $0.resourceID == assetID }
         memoryCache.cache.removeAllObjects()
         let variants: [RequestKey.Variant] = [.thumbnail, .preview, .fullsize, .original]
         for variant in variants {
             let key = RequestKey(accountID: accountID, resourceID: assetID, variant: variant, maxPixelSize: 0)
-            let url = Self.diskURL(root: diskRootURL, key: key)
-            try? FileManager.default.removeItem(at: url)
+            for root in [diskRootURL, offlineRootURL] {
+                try? FileManager.default.removeItem(at: Self.diskURL(root: root, key: key))
+            }
+        }
+    }
+
+    /// After an edit: like `invalidateAsset`, but an offline album keeps a copy, now of the new version.
+    public func refreshAsset(_ assetID: String, accountID: UUID, client: ImmichClient) async {
+        let pinned = [RequestKey.Variant.thumbnail, .preview].filter { variant in
+            let key = RequestKey(accountID: accountID, resourceID: assetID, variant: variant, maxPixelSize: 0)
+            return FileManager.default.fileExists(atPath: Self.diskURL(root: offlineRootURL, key: key).path)
+        }
+        invalidateAsset(assetID, accountID: accountID)
+        for variant in pinned {
+            try? await storeOffline(assetID, variant: variant, accountID: accountID, client: client)
         }
     }
 
@@ -222,13 +362,15 @@ public actor ImagePipeline {
         case .fullsize:
             return client.thumbnailURL(assetID: key.resourceID, size: .fullsize)
         case .original:
-            return client.originalURL(assetID: key.resourceID)
+            return client.originalURL(assetID: key.resourceID, edited: true)
         case .personThumbnail:
             return client.personThumbnailURL(personID: key.resourceID)
         case .userAvatar:
             return client.userProfileImageURL(userID: key.resourceID)
         }
     }
+
+    private static let largestPixelSize = 6000
 
     private static func downsample(data: Data, maxPixelSize: Int) -> UIImage? {
         let sourceOptions: [CFString: Any] = [
@@ -237,17 +379,13 @@ public actor ImagePipeline {
         guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
             return UIImage(data: data)
         }
-        if maxPixelSize <= 0 {
-            guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-                return UIImage(data: data)
-            }
-            return UIImage(cgImage: cgImage)
-        }
         let thumbOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            // Even "full size" goes through here: it applies the EXIF rotation, and the limit keeps a
+            // 48-megapixel photo from taking 190 MB.
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize > 0 ? maxPixelSize : largestPixelSize,
         ]
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
             return UIImage(data: data)

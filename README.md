@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6">
   <img src="https://img.shields.io/badge/iOS%20%2F%20iPadOS-26.0%2B-007AFF?style=flat-square&logo=apple&logoColor=white" alt="iOS 26+">
   <img src="https://img.shields.io/badge/Dependencies-Zero-34C759?style=flat-square" alt="Zero Dependencies">
-  <img src="https://img.shields.io/badge/Immich-v3.x-4250AF?style=flat-square" alt="Immich v3.x">
+  <img src="https://img.shields.io/badge/Immich-v3%20%7C%20v4-4250AF?style=flat-square" alt="Immich v3 and v4">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="Apache-2.0 License"></a>
 </p>
 
@@ -42,7 +42,7 @@
 - **Collections & Utilities** — Animated Memories stories, Albums (`All` / `My` / `Shared` tabs, collaborator roles, activity comments & likes, offline album pinning), People management, Tags browser, Shared Links manager, Duplicate Finder, Large Files scanner, Photo Stacks, Locked Folder (PIN/password session elevation), Partner Photos toggle, Archive, and Trash.
 
 ### Backup, Extensions & Multi-Server
-- **Automatic Camera Roll Backup** — PhotoKit library scanner with album selection, Wi-Fi-only guard, SHA-1 duplicate pre-check, animated progress ring, and `BGTaskScheduler` background refresh.
+- **Automatic Camera Roll Backup** — PhotoKit library scanner with album selection, Wi-Fi-only guard, SHA-1 duplicate pre-check, Live Photo motion, resuming after interruptions, animated progress ring, and `BGTaskScheduler` background refresh.
 - **iOS Share Extension & Home Screen Widgets** — Upload photos and videos directly from Apple Photos, Files, or Safari (`LightwellShareExtension`), and display Small/Medium/Large Featured Photo widgets (`LightwellWidgets`) via a shared App Group container.
 - **Multi-Server & Auto Local/External Switching** — Connect multiple Immich accounts using Email/Password, API Key, or OAuth 2.0 + PKCE (`ASWebAuthenticationSession`), automatically switch between LAN and external server URLs based on reachability, and protect the app with Face ID / Touch ID.
 
@@ -59,7 +59,7 @@ Lightwell is built exclusively on Apple system frameworks (`SwiftUI`, `UIKit`, `
 - **Xcode 26** or newer (Swift 6.2+)
 - **iOS 26.0 / iPadOS 26.0** or newer
 - **[XcodeGen](https://github.com/yonaskolb/XcodeGen)** (`brew install xcodegen`)
-- A self-hosted **[Immich](https://immich.app/)** server (tested against Immich `v3.x`)
+- A self-hosted **[Immich](https://immich.app/)** server (`v3` or `v4`; tested against `v4.0.1`)
 
 ---
 

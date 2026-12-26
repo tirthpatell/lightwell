@@ -18,29 +18,26 @@ public struct TimeBucketSummary: Codable, Sendable, Equatable, Hashable, Identif
 
     public var sectionTitle: String {
         guard let date = bucketDate else { return timeBucket }
-        let fmt = DateFormatter()
-        fmt.locale = Locale.current
-        fmt.timeZone = TimeZone(secondsFromGMT: 0)
-        let currentYear = Calendar.current.component(.year, from: Date())
-        let bucketYear = Calendar(identifier: .gregorian).component(.year, from: date)
-        fmt.dateFormat = (bucketYear == currentYear) ? "MMMM" : "MMMM yyyy"
-        return fmt.string(from: date)
+        let currentYear = Calendar(identifier: .gregorian).component(.year, from: Date())
+        var style = Date.FormatStyle().month(.wide)
+        if year != currentYear { style = style.year() }
+        style.timeZone = .gmt
+        return style.format(date)
     }
 
     public var shortScrubberLabel: String {
         guard let date = bucketDate else { return timeBucket }
-        let fmt = DateFormatter()
-        fmt.locale = Locale.current
-        fmt.timeZone = TimeZone(secondsFromGMT: 0)
-        fmt.dateFormat = "MMM yyyy"
-        return fmt.string(from: date)
+        return Self.monthAndYear.format(date)
     }
 
+    public static let monthAndYear: Date.FormatStyle = {
+        var style = Date.FormatStyle().month(.abbreviated).year()
+        style.timeZone = .gmt
+        return style
+    }()
+
     public var year: Int? {
-        guard let date = bucketDate else { return nil }
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
-        return cal.component(.year, from: date)
+        Int(timeBucket.prefix(4))
     }
 }
 
@@ -60,6 +57,7 @@ public struct TimeBucketPayload: Codable, Sendable, Equatable {
     public let country: [String?]?
     public let stack: [[String]?]?
     public let visibility: [AssetVisibility]?
+    public let localOffsetHours: [Double]?
 
     public var count: Int { id.count }
 
@@ -76,7 +74,8 @@ public struct TimeBucketPayload: Codable, Sendable, Equatable {
         city: [String?]? = nil,
         country: [String?]? = nil,
         stack: [[String]?]? = nil,
-        visibility: [AssetVisibility]? = nil
+        visibility: [AssetVisibility]? = nil,
+        localOffsetHours: [Double]? = nil
     ) {
         self.id = id
         self.fileCreatedAt = fileCreatedAt
@@ -91,13 +90,15 @@ public struct TimeBucketPayload: Codable, Sendable, Equatable {
         self.country = country
         self.stack = stack
         self.visibility = visibility
+        self.localOffsetHours = localOffsetHours
     }
 
     /// Lightweight value-type projection for a single visible cell.
     public func item(at index: Int) -> TimelineItem? {
         guard index >= 0 && index < id.count else { return nil }
         let stackList = stack?[safe: index] ?? nil
-        let stackCount = stackList?.count ?? 0
+        // `[stackId, assetCount]`, not a list of members.
+        let stackCount = stackList?[safe: 1].flatMap { Int($0) } ?? 0
         let durationVal = duration[safe: index] ?? nil
         let isImg = isImage[safe: index] ?? true
         return TimelineItem(
@@ -113,7 +114,31 @@ public struct TimeBucketPayload: Codable, Sendable, Equatable {
             city: city?[safe: index] ?? nil,
             country: country?[safe: index] ?? nil,
             stackCount: stackCount,
-            visibility: visibility?[safe: index] ?? .timeline
+            visibility: visibility?[safe: index] ?? .timeline,
+            localOffsetHours: localOffsetHours?[safe: index] ?? 0
+        )
+    }
+
+    /// Returns a copy without the given assets.
+    public func removing(_ ids: Set<String>) -> TimeBucketPayload {
+        let keep = id.indices.filter { !ids.contains(id[$0]) }
+        guard keep.count != id.count else { return self }
+        func pick<T>(_ values: [T]) -> [T] { keep.compactMap { values[safe: $0] } }
+        return TimeBucketPayload(
+            id: pick(id),
+            fileCreatedAt: pick(fileCreatedAt),
+            isFavorite: pick(isFavorite),
+            isImage: pick(isImage),
+            isTrashed: pick(isTrashed),
+            duration: pick(duration),
+            thumbhash: pick(thumbhash),
+            ratio: pick(ratio),
+            livePhotoVideoId: pick(livePhotoVideoId),
+            city: city.map(pick),
+            country: country.map(pick),
+            stack: stack.map(pick),
+            visibility: visibility.map(pick),
+            localOffsetHours: localOffsetHours.map(pick)
         )
     }
 
@@ -138,7 +163,8 @@ public struct TimeBucketPayload: Codable, Sendable, Equatable {
             city: city,
             country: country,
             stack: stack,
-            visibility: visibility
+            visibility: visibility,
+            localOffsetHours: localOffsetHours
         )
     }
 }
@@ -157,9 +183,15 @@ public struct TimelineItem: Sendable, Equatable, Hashable, Identifiable {
     public let city: String?
     public let country: String?
     public let stackCount: Int
-    public let visibility: AssetVisibility
+    public var visibility: AssetVisibility
+    public let localOffsetHours: Double
 
     public var isLivePhoto: Bool { livePhotoVideoId != nil }
+
+    /// Wall-clock time where the photo was taken, encoded as UTC (see `Date.wallClockFormatted`).
+    public var captureDate: Date? {
+        ImmichDateParser.parse(fileCreatedAt)?.addingTimeInterval(localOffsetHours * 3600)
+    }
 
     public init(
         id: String,
@@ -174,7 +206,8 @@ public struct TimelineItem: Sendable, Equatable, Hashable, Identifiable {
         city: String? = nil,
         country: String? = nil,
         stackCount: Int = 0,
-        visibility: AssetVisibility = .timeline
+        visibility: AssetVisibility = .timeline,
+        localOffsetHours: Double = 0
     ) {
         self.id = id
         self.fileCreatedAt = fileCreatedAt
@@ -189,6 +222,7 @@ public struct TimelineItem: Sendable, Equatable, Hashable, Identifiable {
         self.country = country
         self.stackCount = stackCount
         self.visibility = visibility
+        self.localOffsetHours = localOffsetHours
     }
 
     public init(asset: Asset) {
@@ -205,6 +239,7 @@ public struct TimelineItem: Sendable, Equatable, Hashable, Identifiable {
         self.country = asset.exifInfo?.country
         self.stackCount = asset.stack?.assetCount ?? 0
         self.visibility = asset.effectiveVisibility
+        self.localOffsetHours = 0
     }
 }
 
@@ -219,6 +254,9 @@ public enum TimelineFilter: Sendable, Equatable, Hashable {
     case locked
     case trash
     case tag(id: String)
+
+    /// The locked folder must leave no trace on disk.
+    public var isCacheable: Bool { self != .locked }
 
     public var cacheKey: String {
         switch self {

@@ -161,7 +161,7 @@ struct AlbumActivitySheet: View {
             Haptics.success()
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 
@@ -173,13 +173,15 @@ struct AlbumActivitySheet: View {
             let created = try await client.createActivity(
                 CreateActivityRequest(albumId: album.id, type: .like)
             )
+            // The server returns the existing like when there is one.
+            guard !activities.contains(where: { $0.id == created.id }) else { return }
             withAnimation(.snappy) {
                 activities.append(created)
                 stats = ActivityStatistics(comments: stats.comments, likes: stats.likes + 1)
             }
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 
@@ -196,7 +198,7 @@ struct AlbumActivitySheet: View {
             }
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 }
@@ -207,7 +209,7 @@ private struct AlbumActivityRow: View {
     let activity: AlbumActivity
 
     private var initialLetter: String {
-        let first = activity.user.name.first.map(String.init) ?? "?"
+        let first = activity.user.displayName.first.map(String.init) ?? "?"
         return first.uppercased()
     }
 
@@ -224,7 +226,7 @@ private struct AlbumActivityRow: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(activity.user.name)
+                    Text(activity.user.displayName)
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     if let date = activity.createdDate {
@@ -350,8 +352,7 @@ struct SharedLinksView: View {
     }
 
     private func copyLink(_ link: SharedLink) {
-        guard let client = appState.activeClient else { return }
-        let url = client.publicShareURL(for: link)
+        guard let url = appState.publicShareURL(for: link) else { return }
         UIPasteboard.general.string = url.absoluteString
         Haptics.success()
         appState.showToast("Share link copied", icon: "link")
@@ -366,7 +367,7 @@ struct SharedLinksView: View {
             appState.showToast("Share link revoked", icon: "link.badge.plus")
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
         linkToDelete = nil
     }
@@ -390,7 +391,7 @@ struct DuplicatesView: View {
             } else {
                 List {
                     ForEach(appState.duplicates) { group in
-                        let keepSet = Set(group.suggestedKeepAssetIds ?? [group.assets.first?.id].compactMap { $0 })
+                        let keepSet = group.keepAssetIDs
                         Section {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 12) {
@@ -479,11 +480,12 @@ struct DuplicatesView: View {
         do {
             try await client.deleteAssets(ids: ids, force: false)
             Haptics.success()
+            appState.duplicates.removeAll { $0.id == groupID }
             appState.notifyLibraryChanged()
             appState.showToast("Moved \(ids.count) duplicate\(ids.count == 1 ? "" : "s") to Trash", icon: "trash.fill")
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 }
@@ -563,7 +565,7 @@ struct TagsView: View {
             appState.showToast("Created tag \"\(trimmed)\"", icon: "tag.fill")
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 }
@@ -598,7 +600,7 @@ struct PersonDetailScreen: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
-                        renameDraft = person.name
+                        renameDraft = displayName == "Unnamed" ? "" : displayName
                         showRenameAlert = true
                     } label: {
                         Label("Rename Person", systemImage: "pencil")
@@ -636,7 +638,7 @@ struct PersonDetailScreen: View {
             appState.showToast("Renamed to \(updated.displayName)")
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 
@@ -651,7 +653,7 @@ struct PersonDetailScreen: View {
         } catch {
             isFavorite = !next
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 }

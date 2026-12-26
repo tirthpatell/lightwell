@@ -44,7 +44,8 @@ final class OAuthSessionController: NSObject, ASWebAuthenticationPresentationCon
             let session = ASWebAuthenticationSession(
                 url: url,
                 callbackURLScheme: Self.callbackScheme
-            ) { [weak self] callbackURL, error in
+            ) { @Sendable [weak self] callbackURL, error in
+                // `@Sendable`: the system does not promise to call this on the main thread.
                 Task { @MainActor in
                     self?.activeSession = nil
                     if let error {
@@ -59,7 +60,10 @@ final class OAuthSessionController: NSObject, ASWebAuthenticationPresentationCon
             session.presentationContextProvider = self
             session.prefersEphemeralWebBrowserSession = false
             self.activeSession = session
-            session.start()
+            if !session.start() {
+                activeSession = nil
+                continuation.resume(throwing: ImmichError.invalidResponse)
+            }
         }
     }
 

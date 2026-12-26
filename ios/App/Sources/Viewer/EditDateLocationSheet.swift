@@ -12,7 +12,9 @@ struct EditDateLocationSheet: View {
     let asset: Asset?
     let onSaved: (Asset) -> Void
 
+    /// Wall-clock time encoded as UTC, like everywhere else; the picker runs in GMT to match.
     @State private var date: Date
+    @State private var initialDate: Date
     @State private var updateDate = true
     @State private var updateLocation = false
     @State private var placeQuery = ""
@@ -25,7 +27,8 @@ struct EditDateLocationSheet: View {
         self.item = item
         self.asset = asset
         self.onSaved = onSaved
-        let initialDate = asset?.captureDate ?? ImmichDateParser.parse(item.fileCreatedAt) ?? Date()
+        let initialDate = asset?.captureDate ?? item.captureDate ?? Date()
+        _initialDate = State(initialValue: initialDate)
         _date = State(initialValue: initialDate)
         if let lat = asset?.exifInfo?.latitude, let lon = asset?.exifInfo?.longitude,
            asset?.exifInfo?.hasCoordinates == true
@@ -42,6 +45,7 @@ struct EditDateLocationSheet: View {
                     Toggle("Adjust Capture Date", isOn: $updateDate)
                     if updateDate {
                         DatePicker("Captured", selection: $date, displayedComponents: [.date, .hourAndMinute])
+                            .environment(\.timeZone, .gmt)
                     }
                 }
 
@@ -108,11 +112,13 @@ struct EditDateLocationSheet: View {
                         Task { await save() }
                     }
                     .fontWeight(.semibold)
-                    .disabled(isSaving || (!updateDate && (!updateLocation || selectedCoordinate == nil)))
+                    .disabled(isSaving || (!changesDate && (!updateLocation || selectedCoordinate == nil)))
                 }
             }
         }
     }
+
+    private var changesDate: Bool { updateDate && date != initialDate }
 
     private func searchPlace() async {
         let trimmed = placeQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -128,8 +134,13 @@ struct EditDateLocationSheet: View {
         guard let client = appState.activeClient else { return }
         isSaving = true
         defer { isSaving = false }
+        var details = asset
+        if details == nil, changesDate { details = try? await client.fetchAsset(id: item.id) }
+        let timeZoneOffset = details?.captureTimeZoneOffset ?? item.localOffsetHours * 3600
         let payload = UpdateAssetRequest(
-            dateTimeOriginal: updateDate ? ImmichDateParser.iso8601String(from: date) : nil,
+            dateTimeOriginal: changesDate
+                ? ImmichDateParser.iso8601String(wallClock: date, offset: timeZoneOffset)
+                : nil,
             latitude: updateLocation ? selectedCoordinate?.latitude : nil,
             longitude: updateLocation ? selectedCoordinate?.longitude : nil
         )
@@ -142,7 +153,7 @@ struct EditDateLocationSheet: View {
             dismiss()
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 }

@@ -19,6 +19,8 @@ public final class AccountStore {
     private let accountsKey = "lightwell.accounts.v1"
     private let activeAccountKey = "lightwell.activeAccountID.v1"
     private let pathMonitor = NWPathMonitor()
+    /// Clients are asked for per image and per view update; the Keychain is too slow for that.
+    @ObservationIgnored private var secrets: [UUID: String] = [:]
 
     private struct SharedAccountsState: Codable {
         let accounts: [ServerAccount]
@@ -70,17 +72,20 @@ public final class AccountStore {
     }
 
     public func hasStoredCredential(for account: ServerAccount) -> Bool {
-        keychain.readSecret(for: account.id) != nil
-    }
-
-    public func reloadFromSharedStorage() {
-        loadFromDisk()
+        secret(for: account) != nil
     }
 
     public func client(for account: ServerAccount, overrideURL: URL? = nil) -> ImmichClient? {
-        guard let secret = keychain.readSecret(for: account.id) else { return nil }
+        guard let secret = secret(for: account) else { return nil }
         let creds = ImmichCredentials(method: account.authMethod, secret: secret)
         return ImmichClient(baseURL: overrideURL ?? account.activeServerURL, credentials: creds)
+    }
+
+    private func secret(for account: ServerAccount) -> String? {
+        if let known = secrets[account.id] { return known }
+        let stored = keychain.readSecret(for: account.id)
+        secrets[account.id] = stored
+        return stored
     }
 
     /// Probes the configured `localServerURL` with a short timeout (~1.2s) and switches
@@ -101,6 +106,10 @@ public final class AccountStore {
         }
 
         let reachable = await Self.probeReachability(url: localURL)
+        // The account may have been switched or edited during the probe.
+        guard activeAccount?.id == account.id, activeAccount?.localServerURL == localURL else {
+            return resolvedUsingLocalEndpoint
+        }
         resolvedUsingLocalEndpoint = reachable
         return reachable
     }
@@ -116,25 +125,30 @@ public final class AccountStore {
         let pingURL = url.appending(path: "api").appending(path: "server").appending(path: "ping")
         var req = URLRequest(url: pingURL)
         req.httpMethod = "GET"
-        do {
-            let (_, resp) = try await session.data(for: req)
-            guard let http = resp as? HTTPURLResponse else { return false }
-            return (200..<300).contains(http.statusCode)
-        } catch {
-            return false
-        }
+        // Any device can answer at 192.168.x.x on another network. Only an Immich server says "pong",
+        // and only that may receive the access token.
+        guard let (data, resp) = try? await session.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200
+        else { return false }
+        return (try? JSONDecoder().decode(ServerPingResponse.self, from: data))?.res == "pong"
     }
 
     public func addAccount(_ account: ServerAccount, secret: String, makeActive: Bool = true) throws {
-        try keychain.saveSecret(secret, for: account.id)
-        if let idx = accounts.firstIndex(where: {
-            $0.serverURL == account.serverURL && $0.userID == account.userID
-        }) {
-            let oldID = accounts[idx].id
-            if oldID != account.id {
-                keychain.deleteSecret(for: oldID)
+        var account = account
+        let existing = accounts.firstIndex { $0.serverURL == account.serverURL && $0.userID == account.userID }
+        if let existing {
+            let old = accounts[existing]
+            account = account.adoptingID(old.id)
+            if account.localServerURL == nil {
+                account.localServerURL = old.localServerURL
+                account.preferLocalURL = old.preferLocalURL
+                account.autoSwitchLocalURL = old.autoSwitchLocalURL
             }
-            accounts[idx] = account
+        }
+        try keychain.saveSecret(secret, for: account.id)
+        secrets[account.id] = secret
+        if let existing {
+            accounts[existing] = account
         } else {
             accounts.append(account)
         }
@@ -155,15 +169,18 @@ public final class AccountStore {
     public func setActiveAccount(_ accountID: UUID) {
         guard accounts.contains(where: { $0.id == accountID }) else { return }
         activeAccountID = accountID
+        resolvedUsingLocalEndpoint = false
         persist()
         Task { await resolveActiveEndpoint() }
     }
 
     public func removeAccount(_ accountID: UUID) {
         keychain.deleteSecret(for: accountID)
+        secrets[accountID] = nil
         accounts.removeAll(where: { $0.id == accountID })
         if activeAccountID == accountID {
             activeAccountID = accounts.first?.id
+            resolvedUsingLocalEndpoint = false
         }
         persist()
         Task { await resolveActiveEndpoint() }

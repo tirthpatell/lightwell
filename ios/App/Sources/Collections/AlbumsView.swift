@@ -161,11 +161,11 @@ struct AlbumsView: View {
         do {
             _ = try await client.updateAlbum(id: album.id, payload: UpdateAlbumRequest(albumName: trimmed))
             Haptics.success()
-            await appState.refreshActiveAccountMetadata()
+            await appState.refreshCounts()
             appState.showToast("Album renamed")
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
         albumToRename = nil
     }
@@ -175,11 +175,11 @@ struct AlbumsView: View {
         Haptics.warning()
         do {
             try await client.deleteAlbum(id: album.id)
-            await appState.refreshActiveAccountMetadata()
+            await appState.refreshCounts()
             appState.showToast("Album deleted", icon: "trash.fill")
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
         albumToDelete = nil
     }
@@ -307,7 +307,7 @@ struct AlbumDetailScreen: View {
                     if appState.offlineAlbums.isPinned(album.id) {
                         Button {
                             Haptics.selection()
-                            appState.offlineAlbums.unpinAlbum(album.id)
+                            Task { await appState.offlineAlbums.unpinAlbum(album.id, imagePipeline: appState.imagePipeline) }
                             appState.showToast("Removed offline pin", icon: "arrow.down.circle")
                         } label: {
                             Label("Remove Offline Pin", systemImage: "xmark.circle")
@@ -326,6 +326,9 @@ struct AlbumDetailScreen: View {
                 .accessibilityLabel("Share and Offline Options")
             }
         }
+        .task(id: album.assetCount) {
+            if appState.offlineAlbums.needsUpdate(album) { await pinAlbumOffline(isUpdate: true) }
+        }
         .sheet(isPresented: $showActivitySheet) {
             AlbumActivitySheet(album: album)
                 .presentationDetents([.medium, .large])
@@ -343,29 +346,33 @@ struct AlbumDetailScreen: View {
         isCreatingLink = true
         defer { isCreatingLink = false }
         do {
-            let link = try await client.createSharedLink(
-                CreateSharedLinkRequest(
-                    type: "ALBUM",
-                    albumId: album.id,
-                    description: album.albumName
+            // One link per album is enough; every new one would have to be revoked separately.
+            let existing = try await client.fetchSharedLinks().first {
+                $0.album?.id == album.id && $0.expiresAt == nil && !$0.allowUpload
+            }
+            let link: SharedLink
+            if let existing {
+                link = existing
+            } else {
+                link = try await client.createSharedLink(
+                    CreateSharedLinkRequest(type: "ALBUM", albumId: album.id, description: album.albumName)
                 )
-            )
-            let url = client.publicShareURL(for: link)
-            UIPasteboard.general.string = url.absoluteString
+                Task { await appState.refreshActiveAccountMetadata() }
+            }
+            UIPasteboard.general.string = appState.publicShareURL(for: link)?.absoluteString
             Haptics.success()
-            await appState.refreshActiveAccountMetadata()
             appState.showToast("Album share link copied", icon: "link")
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 
-    private func pinAlbumOffline() async {
+    private func pinAlbumOffline(isUpdate: Bool = false) async {
         guard let account = appState.activeAccount,
               let client = appState.activeClient
         else { return }
-        Haptics.lightImpact()
+        if !isUpdate { Haptics.lightImpact() }
         do {
             let count = try await appState.offlineAlbums.pinAlbum(
                 albumID: album.id,
@@ -374,11 +381,13 @@ struct AlbumDetailScreen: View {
                 imagePipeline: appState.imagePipeline,
                 timelineCache: appState.timelineCache
             )
+            guard !isUpdate else { return }
             Haptics.success()
-            appState.showToast("Cached \(count) items offline", icon: "arrow.down.circle.fill")
+            appState.showToast("\(count) items available offline", icon: "arrow.down.circle.fill")
         } catch {
+            guard !isUpdate else { return }
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 }
@@ -417,12 +426,12 @@ struct AlbumCollaboratorsSheet: View {
                                 Circle()
                                     .fill(Color.accentColor.opacity(0.18))
                                     .frame(width: 34, height: 34)
-                                Text(String(member.user.name.prefix(1)).uppercased())
+                                Text(String(member.user.displayName.prefix(1)).uppercased())
                                     .font(.subheadline.bold())
                                     .foregroundStyle(Color.accentColor)
                             }
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(member.user.name)
+                                Text(member.user.displayName)
                                     .font(.subheadline.weight(.semibold))
                                 Text(member.user.email)
                                     .font(.caption)
@@ -466,7 +475,7 @@ struct AlbumCollaboratorsSheet: View {
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(user.name)
+                                        Text(user.displayName)
                                             .foregroundStyle(.primary)
                                         Text(user.email)
                                             .font(.caption)
@@ -515,11 +524,11 @@ struct AlbumCollaboratorsSheet: View {
             )
             currentAlbum = updated
             Haptics.success()
-            await appState.refreshActiveAccountMetadata()
-            appState.showToast("Added \(user.name)", icon: "person.badge.plus")
+            await appState.refreshCounts()
+            appState.showToast("Added \(user.displayName)", icon: "person.badge.plus")
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 
@@ -531,7 +540,7 @@ struct AlbumCollaboratorsSheet: View {
             Haptics.selection()
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 
@@ -544,7 +553,7 @@ struct AlbumCollaboratorsSheet: View {
             await appState.refreshActiveAccountMetadata()
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 }
@@ -594,12 +603,12 @@ struct CreateAlbumSheet: View {
                 CreateAlbumRequest(albumName: trimmed, description: desc.isEmpty ? nil : desc)
             )
             Haptics.success()
-            await appState.refreshActiveAccountMetadata()
+            await appState.refreshCounts()
             appState.showToast("Created \"\(trimmed)\"")
             dismiss()
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 }

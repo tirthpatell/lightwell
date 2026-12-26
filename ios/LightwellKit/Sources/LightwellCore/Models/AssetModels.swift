@@ -104,44 +104,93 @@ public struct AssetDuration: Codable, Sendable, Equatable, Hashable {
 }
 
 /// Parses the date formats emitted across Immich endpoints:
-/// - ISO-8601 with fractional seconds & Z (`2026-11-28T07:42:00.000Z`)
-/// - ISO-8601 with offset (`2026-11-28T07:42:00+00:00`)
-/// - ISO-8601 without timezone (`2026-12-06T16:15:00`, emitted by `/timeline/bucket`)
+/// - ISO-8601 with or without fractional seconds, `Z` or an offset
+/// - ISO-8601 without timezone (`2026-12-06T16:15:00`, emitted by `/timeline/bucket`), read as UTC
 /// - Bucket date (`2026-12-01`)
+///
+/// Hand-written because it runs for every header and scroll step; creating formatters there is slow.
 public enum ImmichDateParser {
     public static func parse(_ raw: String?) -> Date? {
-        guard let raw, !raw.isEmpty else { return nil }
+        guard let raw else { return nil }
+        var bytes = Array(raw.utf8)[...]
 
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = withFrac.date(from: raw) { return d }
+        func number(_ digits: Int) -> Int? {
+            guard bytes.count >= digits else { return nil }
+            var value = 0
+            for byte in bytes.prefix(digits) {
+                guard (48...57).contains(byte) else { return nil }
+                value = value * 10 + Int(byte - 48)
+            }
+            bytes = bytes.dropFirst(digits)
+            return value
+        }
+        func skip(_ character: Character) -> Bool {
+            guard bytes.first == character.asciiValue else { return false }
+            bytes = bytes.dropFirst()
+            return true
+        }
 
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        if let d = standard.date(from: raw) { return d }
+        guard let year = number(4), skip("-"), let month = number(2), skip("-"), let day = number(2),
+              (1...12).contains(month), (1...31).contains(day)
+        else { return nil }
+        var seconds = Double(daysSinceEpoch(year: year, month: month, day: day)) * 86_400
+        if bytes.isEmpty { return Date(timeIntervalSince1970: seconds) }
 
-        // Local date-time without timezone suffix (e.g. "2026-12-06T16:15:00")
-        let localFmt = DateFormatter()
-        localFmt.locale = Locale(identifier: "en_US_POSIX")
-        localFmt.timeZone = TimeZone(secondsFromGMT: 0)
-        for pattern in [
-            "yyyy-MM-dd'T'HH:mm:ss.SSSSSS",
-            "yyyy-MM-dd'T'HH:mm:ss.SSS",
-            "yyyy-MM-dd'T'HH:mm:ss",
-            "yyyy-MM-dd",
-        ] {
-            localFmt.dateFormat = pattern
-            if let d = localFmt.date(from: raw) {
-                return d
+        guard skip("T") || skip(" "), let hour = number(2), skip(":"), let minute = number(2) else { return nil }
+        seconds += Double(hour * 3600 + minute * 60)
+        if skip(":") {
+            guard let second = number(2) else { return nil }
+            seconds += Double(second)
+        }
+        if skip(".") {
+            var scale = 0.1
+            while let digit = number(1) {
+                seconds += Double(digit) * scale
+                scale /= 10
             }
         }
-        return nil
+        if bytes.isEmpty || skip("Z") {
+            return bytes.isEmpty ? Date(timeIntervalSince1970: seconds) : nil
+        }
+        let sign: Int
+        if skip("+") { sign = 1 } else if skip("-") { sign = -1 } else { return nil }
+        guard let offsetHours = number(2) else { return nil }
+        _ = skip(":")
+        let offsetMinutes = number(2) ?? 0
+        guard bytes.isEmpty else { return nil }
+        return Date(timeIntervalSince1970: seconds - Double(sign * (offsetHours * 3600 + offsetMinutes * 60)))
+    }
+
+    /// Days from 1970-01-01 in the proleptic Gregorian calendar (Howard Hinnant's `days_from_civil`).
+    private static func daysSinceEpoch(year: Int, month: Int, day: Int) -> Int {
+        let y = month <= 2 ? year - 1 : year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yearOfEra = y - era * 400
+        let dayOfYear = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        return era * 146_097 + yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear - 719_468
     }
 
     public static func iso8601String(from date: Date) -> String {
-        let fmt = ISO8601DateFormatter()
-        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fmt.string(from: date)
+        date.formatted(.iso8601.year().month().day().timeZone(separator: .omitted)
+            .time(includingFractionalSeconds: true).timeSeparator(.colon))
+    }
+
+    /// Writes a wall-clock time (a date whose UTC reading is the local time) with its real offset,
+    /// e.g. `2026-12-06T16:15:00.000-08:00`.
+    public static func iso8601String(wallClock: Date, offset: TimeInterval) -> String {
+        let minutes = Int((offset / 60).rounded())
+        let suffix = String(format: "%@%02d:%02d", minutes < 0 ? "-" : "+", abs(minutes) / 60, abs(minutes) % 60)
+        return iso8601String(from: wallClock).replacingOccurrences(of: "Z", with: suffix)
+    }
+}
+
+extension Date {
+    /// Immich hands out capture times as wall-clock time marked UTC. Formatting them in the phone's own
+    /// time zone would shift them, so they are always shown in GMT.
+    public func wallClockFormatted(date: Date.FormatStyle.DateStyle, time: Date.FormatStyle.TimeStyle) -> String {
+        var style = Date.FormatStyle(date: date, time: time)
+        style.timeZone = .gmt
+        return style.format(self)
     }
 }
 
@@ -239,6 +288,16 @@ public struct Person: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let isHidden: Bool?
     public let isFavorite: Bool?
 
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        birthDate = try c.decodeIfPresent(String.self, forKey: .birthDate)
+        thumbnailPath = try c.decodeIfPresent(String.self, forKey: .thumbnailPath)
+        isHidden = try c.decodeIfPresent(Bool.self, forKey: .isHidden)
+        isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite)
+    }
+
     public var displayName: String {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "Unnamed" : trimmed
@@ -276,14 +335,36 @@ public struct Asset: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let stack: AssetStack?
     public let width: Int?
     public let height: Int?
+    public let isEdited: Bool?
 
     public var isVideo: Bool { type == .video }
     public var isLivePhoto: Bool { livePhotoVideoId != nil }
 
+    /// Wall-clock time where the photo was taken, encoded as UTC (see `Date.wallClockFormatted`).
     public var captureDate: Date? {
         ImmichDateParser.parse(localDateTime)
             ?? ImmichDateParser.parse(exifInfo?.dateTimeOriginal)
             ?? ImmichDateParser.parse(fileCreatedAt)
+    }
+
+    /// Offset from UTC where the photo was taken.
+    public var captureTimeZoneOffset: TimeInterval {
+        guard let local = ImmichDateParser.parse(localDateTime),
+              let instant = ImmichDateParser.parse(fileCreatedAt)
+        else { return 0 }
+        let minutes = (local.timeIntervalSince(instant) / 60).rounded()
+        return abs(minutes) <= 14 * 60 ? minutes * 60 : 0
+    }
+
+    /// Upright pixel size of the untouched file; crop coordinates refer to this.
+    public var originalPixelSize: (width: Int, height: Int)? {
+        guard let w = exifInfo?.exifImageWidth, let h = exifInfo?.exifImageHeight, w > 0, h > 0 else {
+            guard let width, let height, width > 0, height > 0 else { return nil }
+            return (width, height)
+        }
+        // EXIF orientations 5-8 are stored on their side.
+        let isSideways = ["5", "6", "7", "8", "-90", "90"].contains(exifInfo?.orientation ?? "")
+        return isSideways ? (h, w) : (w, h)
     }
 
     public var pixelWidth: Int? {

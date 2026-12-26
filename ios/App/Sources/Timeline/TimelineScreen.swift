@@ -18,6 +18,7 @@ struct TimelineScreen: View {
     @State private var contextAlbumAssetIDs: [String]?
     @State private var showDeleteConfirm = false
     @State private var showEmptyTrashConfirm = false
+    @State private var itemToDeletePermanently: TimelineItem?
 
     init(
         title: String,
@@ -34,6 +35,15 @@ struct TimelineScreen: View {
         self.emptyTitle = emptyTitle
         self.emptyMessage = emptyMessage
         _model = State(initialValue: TimelineModel(filter: filter))
+    }
+
+    /// Includes the address: `activeClient` changes when the phone leaves or joins the home network.
+    private var reloadID: [String?] {
+        [
+            appState.activeAccount?.id.uuidString,
+            appState.accountStore.resolvedActiveURL?.absoluteString,
+            appState.timelineReloadToken.uuidString,
+        ]
     }
 
     private var selectionCountTitle: String {
@@ -64,7 +74,7 @@ struct TimelineScreen: View {
                                     appState.notifyLibraryChanged()
                                     appState.showToast("Restored \(ids.count) item\(ids.count == 1 ? "" : "s")")
                                 } catch {
-                                    appState.showToast(error.localizedDescription)
+                                    appState.showError(error)
                                 }
                             }
                         } label: {
@@ -81,7 +91,7 @@ struct TimelineScreen: View {
                                     model.clearSelection()
                                     appState.showToast("Added to Favorites")
                                 } catch {
-                                    appState.showToast(error.localizedDescription)
+                                    appState.showError(error)
                                 }
                             }
                         } label: {
@@ -114,7 +124,7 @@ struct TimelineScreen: View {
                                         appState.showToast("Stacked \(ids.count) photos", icon: "square.stack.fill")
                                     } catch {
                                         Haptics.error()
-                                        appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                                        appState.showError(error)
                                     }
                                 }
                             } label: {
@@ -134,7 +144,7 @@ struct TimelineScreen: View {
                                     appState.notifyLibraryChanged()
                                     appState.showToast(target == .archive ? "Archived" : "Unarchived")
                                 } catch {
-                                    appState.showToast(error.localizedDescription)
+                                    appState.showError(error)
                                 }
                             }
                         } label: {
@@ -195,7 +205,7 @@ struct TimelineScreen: View {
                 }
             }
         }
-        .task(id: "\(appState.activeAccount?.id.uuidString ?? "none")-\(appState.timelineReloadToken.uuidString)") {
+        .task(id: reloadID) {
             await model.bind(
                 accountID: appState.activeAccount?.id,
                 client: appState.activeClient,
@@ -234,11 +244,36 @@ struct TimelineScreen: View {
                         appState.notifyLibraryChanged()
                         appState.showToast(filter == .trash ? "Deleted permanently" : "Moved to Trash")
                     } catch {
-                        appState.showToast(error.localizedDescription)
+                        appState.showError(error)
                     }
                 }
             }
             Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "Delete Permanently?",
+            isPresented: Binding(
+                get: { itemToDeletePermanently != nil },
+                set: { if !$0 { itemToDeletePermanently = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: itemToDeletePermanently
+        ) { item in
+            Button("Delete Permanently", role: .destructive) {
+                Task {
+                    do {
+                        try await model.deleteAssets(ids: [item.id], force: true)
+                        appState.notifyLibraryChanged()
+                        appState.showToast("Deleted permanently", icon: "trash.fill")
+                    } catch {
+                        Haptics.error()
+                        appState.showError(error)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("This item will be removed from your Immich server and can’t be restored.")
         }
         .confirmationDialog(
             "Empty Trash?",
@@ -254,7 +289,7 @@ struct TimelineScreen: View {
                         appState.notifyLibraryChanged()
                         appState.showToast("Trash emptied")
                     } catch {
-                        appState.showToast(error.localizedDescription)
+                        appState.showError(error)
                     }
                 }
             }
@@ -303,8 +338,8 @@ struct TimelineScreen: View {
                     revision: model.revision,
                     isSelecting: model.isSelecting,
                     selectedIDs: model.selectedIDs,
-                    onSelectItem: { section, item in
-                        if let viewer = model.viewerContext(startingAt: section, item: item) {
+                    onSelectItem: { timeBucket, item in
+                        if let viewer = model.viewerContext(startingAt: timeBucket, item: item) {
                             appState.activeViewer = viewer
                         }
                     },
@@ -371,7 +406,7 @@ struct TimelineScreen: View {
                     appState.showToast(next ? "Added to Favorites" : "Removed from Favorites", icon: next ? "heart.fill" : "heart.slash")
                 } catch {
                     Haptics.error()
-                    appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                    appState.showError(error)
                 }
             }
         case .addToAlbum:
@@ -387,19 +422,34 @@ struct TimelineScreen: View {
                     appState.showToast(target == .archive ? "Archived" : "Unarchived", icon: "archivebox.fill")
                 } catch {
                     Haptics.error()
-                    appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                    appState.showError(error)
                 }
             }
+        case .restore:
+            Haptics.lightImpact()
+            Task {
+                do {
+                    try await model.restoreAssets(ids: [item.id])
+                    appState.notifyLibraryChanged()
+                    appState.showToast("Restored", icon: "arrow.uturn.backward")
+                } catch {
+                    Haptics.error()
+                    appState.showError(error)
+                }
+            }
+        case .deletePermanently:
+            Haptics.warning()
+            itemToDeletePermanently = item
         case .trash:
             Haptics.warning()
             Task {
                 do {
-                    try await model.deleteAssets(ids: [item.id], force: filter == .trash)
+                    try await model.deleteAssets(ids: [item.id])
                     appState.notifyLibraryChanged()
                     appState.showToast("Moved to Trash", icon: "trash.fill")
                 } catch {
                     Haptics.error()
-                    appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                    appState.showError(error)
                 }
             }
         }
@@ -411,6 +461,8 @@ enum TimelineContextAction {
     case addToAlbum
     case toggleArchive
     case trash
+    case restore
+    case deletePermanently
 }
 
 /// Reusable sheet to add one or more assets to an existing or newly created album.
@@ -490,12 +542,12 @@ struct AddToAlbumPickerSheet: View {
         defer { isWorking = false }
         do {
             _ = try await client.addAssetsToAlbum(albumID: album.id, assetIDs: assetIDs)
-            await appState.refreshActiveAccountMetadata()
+            await appState.refreshCounts()
             appState.showToast("Added to \(album.albumName)")
             onComplete()
             dismiss()
         } catch {
-            appState.showToast(error.localizedDescription)
+            appState.showError(error)
         }
     }
 
@@ -507,12 +559,12 @@ struct AddToAlbumPickerSheet: View {
         defer { isWorking = false }
         do {
             _ = try await client.createAlbum(CreateAlbumRequest(albumName: name, assetIds: assetIDs))
-            await appState.refreshActiveAccountMetadata()
+            await appState.refreshCounts()
             appState.showToast("Created \"\(name)\"")
             onComplete()
             dismiss()
         } catch {
-            appState.showToast(error.localizedDescription)
+            appState.showError(error)
         }
     }
 }

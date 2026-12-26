@@ -1,13 +1,10 @@
-import CryptoKit
 import Foundation
 import LightwellCore
 import Observation
-import UniformTypeIdentifiers
 
 public struct UploadQueueItem: Identifiable, Sendable, Equatable {
     public enum State: Sendable, Equatable {
-        case queued
-        case checking
+        case preparing
         case uploading
         case uploaded
         case duplicate
@@ -15,11 +12,11 @@ public struct UploadQueueItem: Identifiable, Sendable, Equatable {
     }
 
     public let id: UUID
-    public let filename: String
-    public let byteCount: Int
+    public var filename: String
+    public var byteCount: Int64
     public var state: State
 
-    public init(id: UUID = UUID(), filename: String, byteCount: Int, state: State = .queued) {
+    public init(id: UUID = UUID(), filename: String, byteCount: Int64 = 0, state: State = .preparing) {
         self.id = id
         self.filename = filename
         self.byteCount = byteCount
@@ -27,7 +24,18 @@ public struct UploadQueueItem: Identifiable, Sendable, Equatable {
     }
 }
 
-/// Manages photo/video uploads with SHA-1 deduplication against the Immich server.
+/// A picked file waiting in a temporary location; the upload service deletes it when done.
+public struct PickedMediaFile: Sendable {
+    public let url: URL
+    public let metadata: UploadMetadata
+
+    public init(url: URL, metadata: UploadMetadata) {
+        self.url = url
+        self.metadata = metadata
+    }
+}
+
+/// Uploads hand-picked photos and videos one at a time, so only one of them is on disk twice.
 @MainActor
 @Observable
 public final class PhotoUploadService {
@@ -37,90 +45,63 @@ public final class PhotoUploadService {
     public init() {}
 
     public var completedCount: Int {
-        items.filter {
-            switch $0.state {
-            case .uploaded, .duplicate: return true
-            default: return false
-            }
-        }.count
+        items.count { $0.state == .uploaded || $0.state == .duplicate }
     }
 
     public var progress: Double {
         guard !items.isEmpty else { return 0 }
-        return Double(completedCount) / Double(items.count)
+        let settled = items.count {
+            switch $0.state {
+            case .uploaded, .duplicate, .failed: true
+            case .preparing, .uploading: false
+            }
+        }
+        return Double(settled) / Double(items.count)
     }
 
     public func clearFinished() {
-        items.removeAll {
-            switch $0.state {
-            case .uploaded, .duplicate, .failed: return true
-            default: return false
-            }
-        }
+        guard !isUploading else { return }
+        items.removeAll()
     }
 
+    /// `loaders` fetch one picked item each; they run only when it is that item's turn.
     public func upload(
-        payloads: [(data: Data, filename: String, mimeType: String, createdAt: Date)],
+        _ loaders: [@Sendable () async throws -> PickedMediaFile],
         using client: ImmichClient
     ) async -> Int {
-        guard !payloads.isEmpty else { return 0 }
+        guard !loaders.isEmpty, !isUploading else { return 0 }
         isUploading = true
         defer { isUploading = false }
 
-        var queuedEntries: [(id: UUID, data: Data, filename: String, mimeType: String, createdAt: Date, sha1: String)] = []
-        for entry in payloads {
-            let id = UUID()
-            let digest = Insecure.SHA1.hash(data: entry.data)
-            let sha1 = digest.map { String(format: "%02x", $0) }.joined()
-            items.insert(UploadQueueItem(id: id, filename: entry.filename, byteCount: entry.data.count, state: .checking), at: 0)
-            queuedEntries.append((id, entry.data, entry.filename, entry.mimeType, entry.createdAt, sha1))
-        }
-
-        // Pre-flight bulk duplicate check
-        var duplicateIDs: Set<String> = []
-        let checkItems = queuedEntries.map { BulkUploadCheckItem(id: $0.id.uuidString, checksum: $0.sha1) }
-        if let checkResp = try? await client.checkBulkUpload(items: checkItems) {
-            for r in checkResp.results where r.action == "reject" && r.reason == "duplicate" {
-                duplicateIDs.insert(r.id)
-            }
-        }
+        let ids = loaders.map { _ in UUID() }
+        items.insert(
+            contentsOf: ids.enumerated().map { UploadQueueItem(id: $1, filename: "Item \($0 + 1)") },
+            at: 0
+        )
 
         var uploadedCount = 0
-        for entry in queuedEntries {
-            if duplicateIDs.contains(entry.id.uuidString) {
-                updateState(.duplicate, for: entry.id)
-                continue
-            }
-            updateState(.uploading, for: entry.id)
+        for (id, load) in zip(ids, loaders) {
             do {
-                let response = try await client.uploadAsset(
-                    data: entry.data,
-                    filename: entry.filename,
-                    mimeType: entry.mimeType,
-                    createdAt: entry.createdAt,
-                    modifiedAt: entry.createdAt,
-                    sha1Hex: entry.sha1
-                )
-                if response.status == "duplicate" {
-                    updateState(.duplicate, for: entry.id)
-                } else {
-                    updateState(.uploaded, for: entry.id)
-                    uploadedCount += 1
+                let file = try await load()
+                defer { try? FileManager.default.removeItem(at: file.url) }
+                let size = (try? file.url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                update(id) {
+                    $0.filename = file.metadata.filename
+                    $0.byteCount = Int64(size)
+                    $0.state = .uploading
                 }
+                let outcome = try await MediaFileUploader.upload(fileURL: file.url, metadata: file.metadata, using: client)
+                update(id) { $0.state = outcome == .uploaded ? .uploaded : .duplicate }
+                if outcome == .uploaded { uploadedCount += 1 }
             } catch {
-                updateState(.failed(error.localizedDescription), for: entry.id)
+                update(id) { $0.state = .failed(error.localizedDescription) }
             }
         }
         return uploadedCount
     }
 
-    private func updateState(_ state: UploadQueueItem.State, for id: UUID) {
-        if let idx = items.firstIndex(where: { $0.id == id }) {
-            items[idx].state = state
-        }
-    }
-
-    public static func mimeType(for contentType: UTType?) -> String {
-        contentType?.preferredMIMEType ?? "image/jpeg"
+    private func update(_ id: UUID, _ change: (inout UploadQueueItem) -> Void) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        change(&items[index])
     }
 }

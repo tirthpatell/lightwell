@@ -152,6 +152,18 @@ private enum MapClusterEngine {
         var minLon: Double
         var maxLon: Double
         var samples: [LightwellCore.MapMarker]
+
+        mutating func add(_ marker: LightwellCore.MapMarker) {
+            count += 1
+            sumLat += marker.lat
+            sumLon += marker.lon
+            minLat = min(minLat, marker.lat)
+            maxLat = max(maxLat, marker.lat)
+            minLon = min(minLon, marker.lon)
+            maxLon = max(maxLon, marker.lon)
+            // Enough to browse; the strip on the card shows the first few.
+            if samples.count < 1000 { samples.append(marker) }
+        }
     }
 
     static func initialViewport(for markers: [LightwellCore.MapMarker]) -> MapViewport {
@@ -194,8 +206,8 @@ private enum MapClusterEngine {
         let cellLat = max(viewport.latDelta / 6.5, 0.00025)
         let cellLon = max(viewport.lonDelta / 4.8, 0.00025)
 
-        var buckets: [CellKey: Bucket] = [:]
-        buckets.reserveCapacity(64)
+        var buckets: [Bucket] = []
+        var indexByCell: [CellKey: Int] = [:]
 
         for marker in markers {
             if filterByBounds {
@@ -211,20 +223,12 @@ private enum MapClusterEngine {
                 y: Int(floor(marker.lat / cellLat))
             )
 
-            if var bucket = buckets[key] {
-                bucket.count += 1
-                bucket.sumLat += marker.lat
-                bucket.sumLon += marker.lon
-                if marker.lat < bucket.minLat { bucket.minLat = marker.lat }
-                if marker.lat > bucket.maxLat { bucket.maxLat = marker.lat }
-                if marker.lon < bucket.minLon { bucket.minLon = marker.lon }
-                if marker.lon > bucket.maxLon { bucket.maxLon = marker.lon }
-                if bucket.samples.count < 80 {
-                    bucket.samples.append(marker)
-                }
-                buckets[key] = bucket
+            if let index = indexByCell[key] {
+                // In place: copying the bucket out would copy its markers for every photo.
+                buckets[index].add(marker)
             } else {
-                buckets[key] = Bucket(
+                indexByCell[key] = buckets.count
+                buckets.append(Bucket(
                     representative: marker,
                     count: 1,
                     sumLat: marker.lat,
@@ -234,11 +238,11 @@ private enum MapClusterEngine {
                     minLon: marker.lon,
                     maxLon: marker.lon,
                     samples: [marker]
-                )
+                ))
             }
         }
 
-        let sorted = buckets.values
+        let sorted = buckets
             .sorted { $0.count > $1.count }
             .prefix(maxClusters)
 
@@ -302,7 +306,6 @@ struct MapExploreView: View {
                 .mapControls {
                     MapCompass()
                     MapScaleView()
-                    MapUserLocationButton()
                 }
                 .ignoresSafeArea(edges: .bottom)
 
@@ -316,6 +319,9 @@ struct MapExploreView: View {
         }
         .navigationTitle("Map")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: appState.mapMarkers) {
+            if !isInitializing, let visibleRegion { scheduleClusterUpdate(for: visibleRegion) }
+        }
         .task {
             if appState.mapMarkers.isEmpty {
                 await appState.refreshActiveAccountMetadata()
@@ -687,6 +693,8 @@ struct VideosScreen: View {
 
     @State private var videos: [Asset] = []
     @State private var isLoading = false
+    @State private var nextPage: Int? = 1
+    @State private var errorMessage: String?
 
     private let columns = [
         GridItem(.adaptive(minimum: 112, maximum: 180), spacing: 2)
@@ -701,7 +709,7 @@ struct VideosScreen: View {
                 ContentUnavailableView(
                     "No Videos",
                     systemImage: "video",
-                    description: Text("Videos in your Immich library will appear here.")
+                    description: Text(errorMessage ?? "Videos in your Immich library will appear here.")
                 )
             } else {
                 ScrollView {
@@ -735,6 +743,9 @@ struct VideosScreen: View {
                                     .clipped()
                             }
                             .buttonStyle(.plain)
+                            .onAppear {
+                                if idx >= videos.count - 12 { Task { await loadNextPage() } }
+                            }
                         }
                     }
                 }
@@ -743,25 +754,32 @@ struct VideosScreen: View {
         .navigationTitle("Videos")
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            await loadVideos()
+            if videos.isEmpty { await loadNextPage() }
         }
         .refreshable {
-            await loadVideos()
+            await reload()
         }
     }
 
-    private func loadVideos() async {
-        guard let client = appState.activeClient else { return }
+    private func reload() async {
+        guard !isLoading else { return }
+        nextPage = 1
+        await loadNextPage()
+    }
+
+    private func loadNextPage() async {
+        guard !isLoading, let page = nextPage, let client = appState.activeClient else { return }
         isLoading = true
         defer { isLoading = false }
-        if let resp = try? await client.metadataSearch(MetadataSearchRequest(type: .video, size: 120)) {
-            videos = resp.assets.items
+        do {
+            let response = try await client.metadataSearch(MetadataSearchRequest(type: .video, page: page, size: 120))
+            let known = page == 1 ? [] : Set(videos.map(\.id))
+            let fresh = response.assets.items.filter { !known.contains($0.id) }
+            videos = page == 1 ? fresh : videos + fresh
+            nextPage = response.assets.nextPage.flatMap(Int.init)
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
         }
-    }
-}
-
-private extension String {
-    var nilIfEmpty: String? {
-        isEmpty ? nil : self
     }
 }

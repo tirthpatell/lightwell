@@ -23,6 +23,7 @@ public struct Album: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var dateRangeFormatted: String? {
         guard let start = ImmichDateParser.parse(startDate) else { return nil }
         let fmt = DateFormatter()
+        fmt.timeZone = .gmt
         fmt.dateFormat = "MMM yyyy"
         let startStr = fmt.string(from: start)
         if let end = ImmichDateParser.parse(endDate) {
@@ -110,6 +111,7 @@ public struct UpdateAssetRequest: Codable, Sendable {
     public let dateTimeOriginal: String?
     public let latitude: Double?
     public let longitude: Double?
+    public let livePhotoVideoId: String?
 
     public init(
         isFavorite: Bool? = nil,
@@ -118,8 +120,10 @@ public struct UpdateAssetRequest: Codable, Sendable {
         rating: Int? = nil,
         dateTimeOriginal: String? = nil,
         latitude: Double? = nil,
-        longitude: Double? = nil
+        longitude: Double? = nil,
+        livePhotoVideoId: String? = nil
     ) {
+        self.livePhotoVideoId = livePhotoVideoId
         self.isFavorite = isFavorite
         self.description = description
         self.visibility = visibility
@@ -127,6 +131,27 @@ public struct UpdateAssetRequest: Codable, Sendable {
         self.dateTimeOriginal = dateTimeOriginal
         self.latitude = latitude
         self.longitude = longitude
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isFavorite, description, visibility, rating, dateTimeOriginal, latitude, longitude, livePhotoVideoId
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(isFavorite, forKey: .isFavorite)
+        try c.encodeIfPresent(description, forKey: .description)
+        try c.encodeIfPresent(visibility, forKey: .visibility)
+        // The server clears a rating with null and rejects 0.
+        if rating == 0 {
+            try c.encodeNil(forKey: .rating)
+        } else {
+            try c.encodeIfPresent(rating, forKey: .rating)
+        }
+        try c.encodeIfPresent(dateTimeOriginal, forKey: .dateTimeOriginal)
+        try c.encodeIfPresent(latitude, forKey: .latitude)
+        try c.encodeIfPresent(longitude, forKey: .longitude)
+        try c.encodeIfPresent(livePhotoVideoId, forKey: .livePhotoVideoId)
     }
 }
 
@@ -504,7 +529,8 @@ public struct ServerPingResponse: Codable, Sendable, Equatable {
 }
 
 public struct SearchAssetPage: Codable, Sendable, Equatable {
-    public let total: Int
+    /// Removed in Immich v4.
+    public let total: Int?
     public let count: Int
     public let items: [Asset]
     public let nextPage: String?
@@ -605,6 +631,7 @@ public struct BulkUploadCheckResult: Codable, Sendable, Equatable {
     public let action: String
     public let assetId: String?
     public let reason: String?
+    public let isTrashed: Bool?
 }
 
 public struct BulkUploadCheckResponse: Codable, Sendable, Equatable {
@@ -667,6 +694,16 @@ public struct DuplicateGroup: Codable, Sendable, Equatable, Hashable, Identifiab
     public let suggestedKeepAssetIds: [String]?
 
     public var id: String { duplicateId }
+
+    /// The assets to keep: the server's suggestion, or the largest file when it has none.
+    /// Never empty for a group with assets, so "keep best" can never trash the whole group.
+    public var keepAssetIDs: Set<String> {
+        let present = Set(assets.map(\.id))
+        let suggested = Set(suggestedKeepAssetIds ?? []).intersection(present)
+        if !suggested.isEmpty { return suggested }
+        let largest = assets.max { ($0.exifInfo?.fileSizeInByte ?? 0) < ($1.exifInfo?.fileSizeInByte ?? 0) }
+        return Set([largest?.id].compactMap { $0 })
+    }
 }
 
 public enum PartnerDirection: String, Sendable {
@@ -681,6 +718,16 @@ public struct Partner: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let inTimeline: Bool?
     public let avatarColor: String?
     public let profileImagePath: String?
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        email = try c.decode(String.self, forKey: .email)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        inTimeline = try c.decodeIfPresent(Bool.self, forKey: .inTimeline)
+        avatarColor = try c.decodeIfPresent(String.self, forKey: .avatarColor)
+        profileImagePath = try c.decodeIfPresent(String.self, forKey: .profileImagePath)
+    }
 }
 
 public struct CreateTagRequest: Codable, Sendable {
@@ -708,10 +755,12 @@ public struct UpdatePersonRequest: Codable, Sendable {
 public struct RandomSearchRequest: Codable, Sendable {
     public let size: Int
     public let type: AssetType?
+    public let visibility: AssetVisibility?
 
-    public init(size: Int = 12, type: AssetType? = .image) {
+    public init(size: Int = 12, type: AssetType? = .image, visibility: AssetVisibility? = .timeline) {
         self.size = size
         self.type = type
+        self.visibility = visibility
     }
 }
 

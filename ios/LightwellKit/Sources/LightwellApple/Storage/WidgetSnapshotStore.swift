@@ -29,6 +29,8 @@ public actor WidgetSnapshotStore {
     }
 
     private let rootDirectory: URL
+    /// Changes whenever the photos on the Home Screen must go, so an update already under way stops.
+    public private(set) var generation = 0
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -47,7 +49,7 @@ public actor WidgetSnapshotStore {
         return caches.appending(path: "Lightwell", directoryHint: .isDirectory)
     }
 
-    public func updateSnapshots(from assets: [Asset], client: ImmichClient) async {
+    public func updateSnapshots(from assets: [Asset], client: ImmichClient, generation expected: Int) async {
         let candidates = assets.filter { !$0.isVideo }.prefix(6)
         guard !candidates.isEmpty else { return }
 
@@ -57,12 +59,14 @@ public actor WidgetSnapshotStore {
             let destURL = rootDirectory.appending(path: fileName)
             if !FileManager.default.fileExists(atPath: destURL.path) {
                 let url = client.thumbnailURL(assetID: asset.id, size: .preview)
-                guard let data = try? await client.fetchData(url: url) else { continue }
+                let data = try? await client.fetchData(url: url)
+                guard generation == expected else { return }
+                guard let data else { continue }
                 try? data.write(to: destURL, options: .atomic)
             }
 
             let location = asset.exifInfo?.locationSummary
-            let dateStr = asset.captureDate?.formatted(.dateTime.month(.abbreviated).year())
+            let dateStr = asset.captureDate.map { TimeBucketSummary.monthAndYear.format($0) }
             let title = location ?? dateStr ?? "Featured Photo"
             let subtitle = location != nil ? dateStr : nil
 
@@ -77,10 +81,36 @@ public actor WidgetSnapshotStore {
             )
         }
 
-        guard !snapshots.isEmpty, let data = try? encoder.encode(snapshots) else { return }
-        let manifestURL = rootDirectory.appending(path: "snapshots.json")
-        try? data.write(to: manifestURL, options: .atomic)
+        guard generation == expected, !snapshots.isEmpty, let data = try? encoder.encode(snapshots) else { return }
+        try? data.write(to: rootDirectory.appending(path: "snapshots.json"), options: .atomic)
+        removeImages(except: Set(snapshots.map(\.imageFileName)))
+        reloadWidgets()
+    }
 
+    /// True when the featured photos are due for a change. iOS limits how often widgets may reload.
+    public func needsUpdate(maxAge: TimeInterval = 6 * 3600) -> Bool {
+        let manifest = rootDirectory.appending(path: "snapshots.json")
+        guard let written = (try? manifest.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        else { return true }
+        return Date().timeIntervalSince(written) > maxAge
+    }
+
+    /// Removes the photos from the Home Screen (sign-out, account switch, photo moved to the Locked Folder).
+    public func clear() {
+        generation += 1
+        try? FileManager.default.removeItem(at: rootDirectory.appending(path: "snapshots.json"))
+        removeImages(except: [])
+        reloadWidgets()
+    }
+
+    private func removeImages(except keep: Set<String>) {
+        let files = (try? FileManager.default.contentsOfDirectory(at: rootDirectory, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.pathExtension == "jpg" && !keep.contains(file.lastPathComponent) {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    private func reloadWidgets() {
         #if canImport(WidgetKit)
         WidgetCenter.shared.reloadAllTimelines()
         #endif

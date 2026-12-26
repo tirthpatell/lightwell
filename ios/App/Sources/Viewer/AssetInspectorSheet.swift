@@ -83,9 +83,9 @@ struct AssetInspectorSheet: View {
 
     private var dateAndFileSection: some View {
         Section {
-            if let date = asset?.captureDate ?? ImmichDateParser.parse(item.fileCreatedAt) {
+            if let date = asset?.captureDate ?? item.captureDate {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(date.formatted(date: .complete, time: .shortened))
+                    Text(date.wallClockFormatted(date: .complete, time: .shortened))
                         .font(.headline)
                     if let tz = asset?.exifInfo?.timeZone {
                         Text(tz)
@@ -168,6 +168,7 @@ struct AssetInspectorSheet: View {
     private func updateRating(_ newRating: Int) async {
         guard let client = appState.activeClient else { return }
         Haptics.selection()
+        let previous = currentRating
         currentRating = newRating
         do {
             let updated = try await client.updateAsset(
@@ -176,8 +177,9 @@ struct AssetInspectorSheet: View {
             )
             onAssetUpdated(updated)
         } catch {
+            currentRating = previous
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 
@@ -332,7 +334,7 @@ struct AssetInspectorSheet: View {
             Haptics.success()
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 
@@ -350,7 +352,7 @@ struct AssetInspectorSheet: View {
             appState.showToast("Caption saved", icon: "checkmark.circle.fill")
         } catch {
             Haptics.error()
-            appState.showToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            appState.showError(error)
         }
     }
 }

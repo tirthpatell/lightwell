@@ -15,28 +15,44 @@ public enum MediaPlaybackFactory {
         if !cookies.isEmpty {
             return AVURLAsset(url: url, options: [AVURLAssetHTTPCookiesKey: cookies])
         }
-        // Fallback for API-key accounts where session cookies are not available
-        let data = try await client.fetchData(url: url)
-        let tempURL = FileManager.default.temporaryDirectory
-            .appending(path: "lightwell-video-\(assetID).mp4")
-        try data.write(to: tempURL, options: .atomic)
-        return AVURLAsset(url: tempURL)
+        // API-key accounts have no session cookie, so the video is downloaded first.
+        let file = exportDirectory.appending(path: "video-\(assetID).mp4")
+        if !FileManager.default.fileExists(atPath: file.path) {
+            try createExportDirectory(exportDirectory)
+            try await client.downloadFile(url: url, to: file)
+        }
+        return AVURLAsset(url: file)
     }
 
-    /// Downloads the original asset bytes into a temporary file suitable for Share Sheet or Save.
+    /// Holds files for playback, sharing and saving. Emptied at every launch.
+    private static var exportDirectory: URL {
+        FileManager.default.temporaryDirectory.appending(path: "LightwellExports", directoryHint: .isDirectory)
+    }
+
+    private static func createExportDirectory(_ url: URL) throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    }
+
+    public static func removeExports() {
+        try? FileManager.default.removeItem(at: exportDirectory)
+    }
+
+    /// Downloads an asset into a temporary file suitable for Share Sheet or Save.
+    /// `edited` asks for the cropped or rotated version, which the server renders as JPEG.
     public static func downloadOriginalToTemporaryFile(
         assetID: String,
         suggestedFilename: String,
+        edited: Bool = false,
         client: ImmichClient
     ) async throws -> URL {
-        let data = try await client.fetchData(url: client.originalURL(assetID: assetID))
-        let safeName = suggestedFilename.isEmpty ? "\(assetID).bin" : suggestedFilename
-        let dir = FileManager.default.temporaryDirectory
-            .appending(path: "LightwellExport-\(assetID)", directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dest = dir.appending(path: safeName)
-        try data.write(to: dest, options: .atomic)
-        return dest
+        let directory = exportDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try createExportDirectory(directory)
+        var name = (suggestedFilename as NSString).lastPathComponent
+        if name.isEmpty || name == "/" { name = assetID }
+        if edited { name = (name as NSString).deletingPathExtension + ".jpg" }
+        let destination = directory.appending(path: name)
+        try await client.downloadFile(url: client.originalURL(assetID: assetID, edited: edited), to: destination)
+        return destination
     }
 
     /// Saves a downloaded local file (image or video) to the user's Apple Photos library.
