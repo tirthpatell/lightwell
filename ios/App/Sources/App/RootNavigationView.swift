@@ -98,7 +98,7 @@ struct RootNavigationView: View {
             AssetViewerView(presentation: presentation)
                 .presentationBackground(.clear)
         }
-        .sheet(isPresented: $state.isAccountSheetPresented) {
+        .sheet(isPresented: $state.isAccountSheetPresented, onDismiss: { appState.accountSheetClosed() }) {
             AccountSettingsSheet()
         }
         .sheet(isPresented: $state.isAddServerSheetPresented, onDismiss: { appState.needsNewSession = false }) {

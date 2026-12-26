@@ -356,6 +356,13 @@ public struct Asset: Codable, Sendable, Equatable, Hashable, Identifiable {
         return abs(minutes) <= 14 * 60 ? minutes * 60 : 0
     }
 
+    /// Camera photos can hold HDR, which the server's previews leave out. Raw files and panoramas over 20 MB
+    /// are not worth downloading for it.
+    public var mayContainHDR: Bool {
+        guard exifInfo?.make?.isEmpty == false, (exifInfo?.fileSizeInByte ?? .max) <= 20_000_000 else { return false }
+        return ["heic", "heif", "jpg", "jpeg", "avif"].contains { originalFileName.lowercased().hasSuffix("." + $0) }
+    }
+
     /// Upright pixel size of the untouched file; crop coordinates refer to this.
     public var originalPixelSize: (width: Int, height: Int)? {
         guard let w = exifInfo?.exifImageWidth, let h = exifInfo?.exifImageHeight, w > 0, h > 0 else {

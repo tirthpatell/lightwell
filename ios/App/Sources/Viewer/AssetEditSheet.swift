@@ -257,11 +257,19 @@ struct AssetEditSheet: View {
     }
 
     /// The server renders the new preview in the background; loading it earlier would bring back the old one.
+    /// The edit itself is already saved, so a slow connection must not keep the editor open for long.
     private func waitForNewPreview(client: ImmichClient) async {
-        for _ in 0..<20 {
-            try? await Task.sleep(for: .milliseconds(500))
-            let current = try? await client.fetchAsset(id: item.id)
-            if let current, current.thumbhash != (details?.thumbhash ?? item.thumbhash) { return }
+        let (id, old) = (item.id, details?.thumbhash ?? item.thumbhash)
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    if let current = try? await client.fetchAsset(id: id), current.thumbhash != old { return }
+                }
+            }
+            group.addTask { try? await Task.sleep(for: .seconds(10)) }
+            await group.next()
+            group.cancelAll()
         }
     }
 

@@ -209,11 +209,8 @@ struct AccountSettingsSheet: View {
         Section("Backup & Uploads") {
             Button {
                 Haptics.selection()
+                appState.sheetAfterAccount = .backup
                 dismiss()
-                Task {
-                    try? await Task.sleep(for: .milliseconds(250))
-                    appState.isBackupSheetPresented = true
-                }
             } label: {
                 HStack {
                     Label("Automatic Photo Backup", systemImage: "icloud.and.arrow.up.fill")
@@ -226,11 +223,8 @@ struct AccountSettingsSheet: View {
 
             Button {
                 Haptics.selection()
+                appState.sheetAfterAccount = .upload
                 dismiss()
-                Task {
-                    try? await Task.sleep(for: .milliseconds(250))
-                    appState.isUploadSheetPresented = true
-                }
             } label: {
                 Label("Manual Upload from Library", systemImage: "photo.badge.plus")
             }
@@ -316,11 +310,8 @@ struct AccountSettingsSheet: View {
             }
 
             Button {
+                appState.sheetAfterAccount = .addServer
                 dismiss()
-                Task {
-                    try? await Task.sleep(for: .milliseconds(250))
-                    appState.isAddServerSheetPresented = true
-                }
             } label: {
                 Label("Add Immich Server", systemImage: "plus.circle")
             }

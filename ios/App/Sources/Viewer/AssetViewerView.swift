@@ -51,6 +51,13 @@ struct AssetViewerView: View {
         return detailCache[id]
     }
 
+    /// The photo on screen, when its original should replace the server's preview for the sake of HDR.
+    private var hdrItemID: String? {
+        guard let asset = currentAsset, asset.mayContainHDR, appState.backupService.allowsLargeDownloads
+        else { return nil }
+        return asset.id
+    }
+
     private var shouldShowChrome: Bool {
         chromeVisible && !isSlideshowActive && !isInteractiveDragging
     }
@@ -69,6 +76,7 @@ struct AssetViewerView: View {
                         client: client,
                         imagePipeline: appState.imagePipeline,
                         reloadNonce: imageReloadNonce,
+                        hdrItemID: hdrItemID,
                         onSingleTap: {
                             if isSlideshowActive {
                                 stopSlideshow()
@@ -752,6 +760,7 @@ private struct AssetPagerView: UIViewControllerRepresentable {
     let client: ImmichClient
     let imagePipeline: ImagePipeline
     let reloadNonce: UUID
+    let hdrItemID: String?
     let onSingleTap: () -> Void
     let onInteractiveDragChanged: (Bool) -> Void
     let onInteractiveDismissComplete: () -> Void
@@ -792,6 +801,7 @@ private struct AssetPagerView: UIViewControllerRepresentable {
             onInteractiveDismissComplete: onInteractiveDismissComplete,
             onSwipeUpInspector: onSwipeUpInspector
         )
+        uiViewController.showHDR(itemID: hdrItemID)
     }
 }
 
@@ -945,6 +955,11 @@ private final class AssetPagerContainerViewController: UIViewController,
         } else if nonceChanged, let current = currentPage {
             current.reloadMedia()
         }
+    }
+
+    func showHDR(itemID: String?) {
+        guard let itemID, let page = currentPage as? PhotoPageViewController, page.itemID == itemID else { return }
+        page.showHDR()
     }
 
     private func show(_ index: Int, direction: UIPageViewController.NavigationDirection = .forward, animated: Bool) {
@@ -1155,6 +1170,8 @@ private final class PhotoPageViewController: UIViewController, UIScrollViewDeleg
     private var isShowingOriginal = false
     private var loadTask: Task<Void, Never>?
     private var originalTask: Task<Void, Never>?
+    private var hdrTask: Task<Void, Never>?
+    private var isShowingHDR = false
     private var livePhotoTask: Task<Void, Never>?
     private var livePlayer: AVPlayer?
     private var livePlayerLayer: AVPlayerLayer?
@@ -1254,6 +1271,8 @@ private final class PhotoPageViewController: UIViewController, UIScrollViewDeleg
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         stopLivePhoto()
+        hdrTask?.cancel()
+        hdrTask = nil
         if scrollView.zoomScale > 1.01 {
             scrollView.setZoomScale(1.0, animated: false)
             scrollView.panGestureRecognizer.isEnabled = false
@@ -1263,11 +1282,15 @@ private final class PhotoPageViewController: UIViewController, UIScrollViewDeleg
     deinit {
         loadTask?.cancel()
         originalTask?.cancel()
+        hdrTask?.cancel()
         livePhotoTask?.cancel()
     }
 
     func reloadMedia() {
         originalTask?.cancel()
+        hdrTask?.cancel()
+        hdrTask = nil
+        isShowingHDR = false
         hasRequestedOriginal = false
         isShowingOriginal = false
         scrollView.setZoomScale(1, animated: false)
@@ -1297,9 +1320,28 @@ private final class PhotoPageViewController: UIViewController, UIScrollViewDeleg
         loadTask = Task { @MainActor [weak self] in
             guard let preview = try? await pipeline.image(for: previewKey, client: client),
                   !Task.isCancelled,
-                  let self, !self.isShowingOriginal
+                  let self, !self.isShowingOriginal, !self.isShowingHDR
             else { return }
             self.imageView.image = preview
+        }
+    }
+
+    /// Replaces the preview with the original at screen size, which brings out its HDR.
+    func showHDR() {
+        guard hdrTask == nil, !isShowingHDR, !isShowingOriginal else { return }
+        let key = item.imageKey(.original, maxPixelSize: 2400, accountID: accountID)
+        let pipeline = imagePipeline
+        let client = client
+        hdrTask = Task { @MainActor [weak self] in
+            // Swiping past a photo should not download it.
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let image = try? await pipeline.image(for: key, client: client),
+                  !Task.isCancelled, let self, !self.isShowingOriginal
+            else { return }
+            self.isShowingHDR = true
+            UIView.transition(with: self.imageView, duration: 0.25, options: [.transitionCrossDissolve, .allowUserInteraction]) {
+                self.imageView.image = image
+            }
         }
     }
 

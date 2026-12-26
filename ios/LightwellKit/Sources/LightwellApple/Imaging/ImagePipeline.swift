@@ -135,7 +135,7 @@ public actor ImagePipeline {
         }
         if inFlight[key]?.id == id { inFlight[key] = nil }
         let image = try result.get()
-        let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
         memoryCache.cache.setObject(image, forKey: key.memoryKey, cost: max(cost, 1))
         return image
     }
@@ -371,6 +371,7 @@ public actor ImagePipeline {
     }
 
     private static let largestPixelSize = 6000
+    private static let largestHDRPixelSize = 4096
 
     private static func downsample(data: Data, maxPixelSize: Int) -> UIImage? {
         let sourceOptions: [CFString: Any] = [
@@ -379,14 +380,21 @@ public actor ImagePipeline {
         guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
             return UIImage(data: data)
         }
-        let thumbOptions: [CFString: Any] = [
+        // iPhone HDR: a normal image plus a gain map, which ImageIO applies only on request. The result takes
+        // 8 bytes per pixel, hence the lower limit.
+        let hasGainMap = [kCGImageAuxiliaryDataTypeISOGainMap, kCGImageAuxiliaryDataTypeHDRGainMap].contains {
+            CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, $0) != nil
+        }
+        let limit = hasGainMap ? largestHDRPixelSize : largestPixelSize
+        var thumbOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             // Even "full size" goes through here: it applies the EXIF rotation, and the limit keeps a
             // 48-megapixel photo from taking 190 MB.
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize > 0 ? maxPixelSize : largestPixelSize,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize > 0 ? min(maxPixelSize, limit) : limit,
         ]
+        if hasGainMap { thumbOptions[kCGImageSourceDecodeRequest] = kCGImageSourceDecodeToHDR }
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
             return UIImage(data: data)
         }

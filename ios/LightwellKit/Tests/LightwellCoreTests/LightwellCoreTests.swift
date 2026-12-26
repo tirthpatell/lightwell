@@ -136,6 +136,7 @@ struct LightwellCoreTests {
         let asset = try decodeAsset(#""fileCreatedAt":"2026-12-06T16:15:00.000Z","localDateTime":"2026-12-06T08:15:00.000Z""#)
         #expect(asset.captureDate == item.captureDate)
         #expect(asset.captureTimeZoneOffset == -8 * 3600)
+        #expect(!asset.mayContainHDR)
         #expect(TimeBucketSummary(timeBucket: "2025-01-01", count: 1).year == 2025)
         #expect(TimeBucketSummary(timeBucket: "2025-01-01", count: 1).sectionTitle.contains("2025"))
     }

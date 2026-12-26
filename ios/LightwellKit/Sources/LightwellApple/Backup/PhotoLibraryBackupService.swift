@@ -72,6 +72,8 @@ public final class PhotoLibraryBackupService {
     @ObservationIgnored private var backupTask: Task<Int, Never>?
     @ObservationIgnored private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var isOnWiFi = true
+    /// Wi-Fi that is neither a hotspot nor in Low Data Mode.
+    public private(set) var allowsLargeDownloads = false
     @ObservationIgnored private var wasInterrupted = false
     /// Items the server only has in its trash. They are not uploaded again, but will disappear there.
     @ObservationIgnored private var trashedOnServer = 0
@@ -84,8 +86,10 @@ public final class PhotoLibraryBackupService {
     public init() {
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let wifi = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
+            let unmetered = wifi && !path.isExpensive && !path.isConstrained
             Task { @MainActor in
                 self?.isOnWiFi = wifi
+                self?.allowsLargeDownloads = unmetered
             }
         }
         pathMonitor.start(queue: DispatchQueue(label: "app.lightwell.backup.network"))

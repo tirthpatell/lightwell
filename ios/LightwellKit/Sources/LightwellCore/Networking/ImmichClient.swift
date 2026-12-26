@@ -92,6 +92,8 @@ public struct URLSessionTransport: HTTPTransport {
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.urlCache = nil
+        // Without any answer for this long the connection is dead; the default of 60 s leaves screens hanging.
+        config.timeoutIntervalForRequest = 30
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config)
     }()

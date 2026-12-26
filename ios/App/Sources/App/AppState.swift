@@ -21,6 +21,10 @@ struct ViewerPresentation: Identifiable, Hashable {
     }
 }
 
+enum SheetAfterAccount {
+    case backup, upload, addServer
+}
+
 struct ToastBanner: Equatable {
     let message: String
     let systemImage: String?
@@ -66,6 +70,8 @@ final class AppState {
     // Global presentation & feedback
     var activeViewer: ViewerPresentation?
     var isAccountSheetPresented = false
+    /// Opened once the account sheet has closed: a sheet presented while another one closes is dropped.
+    @ObservationIgnored var sheetAfterAccount: SheetAfterAccount?
     var isAddServerSheetPresented = false
     var isUploadSheetPresented = false
     var isBackupSheetPresented = false
@@ -132,6 +138,16 @@ final class AppState {
             return max(0.12, uploadService.progress)
         }
         return nil
+    }
+
+    func accountSheetClosed() {
+        switch sheetAfterAccount {
+        case .backup: isBackupSheetPresented = true
+        case .upload: isUploadSheetPresented = true
+        case .addServer: isAddServerSheetPresented = true
+        case nil: break
+        }
+        sheetAfterAccount = nil
     }
 
     func showToast(_ message: String, icon: String? = "checkmark.circle.fill") {
