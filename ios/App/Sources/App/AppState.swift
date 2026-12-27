@@ -137,6 +137,8 @@ final class AppState {
     @ObservationIgnored private var libraryChangeTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundTimeID = UIBackgroundTaskIdentifier.invalid
     @ObservationIgnored private var lockTask: Task<Void, Never>?
+    @ObservationIgnored private var lockCount = 0
+    @ObservationIgnored private var isUnlocking = false
     @ObservationIgnored private var lockTimeID = UIBackgroundTaskIdentifier.invalid
     @ObservationIgnored private var lastFullRefresh: Date?
     @ObservationIgnored private var enteredBackgroundAt: Date?
@@ -561,6 +563,32 @@ final class AppState {
 
     // MARK: - Locked Folder
 
+    /// Returns a mark for `finishUnlocking` to notice that the folder was left in the meantime.
+    func beginUnlocking(accountID: UUID) async -> Int {
+        let mark = lockCount
+        // A lock request still under way would close the folder right after it is unlocked.
+        await lockTask?.value
+        isUnlocking = true
+        UserDefaults.standard.set(true, forKey: Self.lockKey(for: accountID))
+        return mark
+    }
+
+    /// Returns whether the folder is open. A failed request may have reached the server all the same.
+    func finishUnlocking(succeeded: Bool, mark: Int, accountID: UUID, client: ImmichClient) -> Bool {
+        isUnlocking = false
+        guard activeAccount?.id == accountID else {
+            Task { try? await client.lockSession() }
+            return false
+        }
+        guard succeeded else {
+            sendPendingLock()
+            return false
+        }
+        lockedFolderUnlocked()
+        if mark != lockCount { lockLockedFolder() }
+        return isLockedFolderUnlocked
+    }
+
     func lockedFolderUnlocked() {
         isLockedFolderUnlocked = true
         if let accountID = activeAccount?.id { UserDefaults.standard.set(true, forKey: Self.lockKey(for: accountID)) }
@@ -568,6 +596,7 @@ final class AppState {
 
     /// Ends the elevated session: until then, the server includes locked photos in searches.
     func lockLockedFolder() {
+        lockCount += 1
         guard isLockedFolderUnlocked else { return }
         isLockedFolderUnlocked = false
         if activeViewer?.items.contains(where: { $0.visibility == .locked }) == true { activeViewer = nil }
@@ -576,18 +605,13 @@ final class AppState {
         sendPendingLock()
     }
 
-    /// A lock request still under way would close a folder unlocked right after it.
-    func finishLocking() async {
-        await lockTask?.value
-    }
-
     private static func lockKey(for accountID: UUID) -> String {
         "lightwell.pendingLock.v1.\(accountID.uuidString)"
     }
 
     /// Repeated until the server has confirmed it, also after the app was closed with the folder open.
     private func sendPendingLock() {
-        guard !isLockedFolderUnlocked, let accountID = activeAccount?.id, let client = activeClient,
+        guard !isLockedFolderUnlocked, !isUnlocking, let accountID = activeAccount?.id, let client = activeClient,
               UserDefaults.standard.bool(forKey: Self.lockKey(for: accountID))
         else { return }
         guard lockTask == nil else { return }

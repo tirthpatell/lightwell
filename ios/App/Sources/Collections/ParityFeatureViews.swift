@@ -386,15 +386,16 @@ struct LockedFolderScreen: View {
         errorMessage = nil
         isWorking = true
         defer { isWorking = false }
-        await appState.finishLocking()
+        let mark = await appState.beginUnlocking(accountID: accountID)
         do {
             try await unlocking(client)
             pin = ""
             repeatedPIN = ""
-            guard appState.activeAccount?.id == accountID else { return }
-            Haptics.success()
-            appState.lockedFolderUnlocked()
+            if appState.finishUnlocking(succeeded: true, mark: mark, accountID: accountID, client: client) {
+                Haptics.success()
+            }
         } catch {
+            _ = appState.finishUnlocking(succeeded: false, mark: mark, accountID: accountID, client: client)
             Haptics.error()
             pin = ""
             repeatedPIN = ""

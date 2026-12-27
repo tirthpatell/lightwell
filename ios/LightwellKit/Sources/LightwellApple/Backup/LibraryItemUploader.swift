@@ -141,11 +141,10 @@ struct LibraryItemUploader: Sendable {
             // This account had it, so there is no need to read the original once more.
             if await ledger.needsStack(id, account: account) { return nil }
         }
-        // Looking up a video is not worth downloading its original from iCloud.
-        guard let original = parts.original,
-              let sha1 = try? await PhotoAssetExporter.sha1Hex(of: original, allowsNetwork: original.type == .photo),
-              let found = try await MediaFileUploader.existing(sha1Hex: sha1, using: client)
-        else { return nil }
+        guard let original = parts.original else { return nil }
+        // Fails if the original cannot be read: it may be in the Locked Folder, where the edit would belong, too.
+        let sha1 = try await PhotoAssetExporter.sha1Hex(of: original, allowsNetwork: true)
+        guard let found = try await MediaFileUploader.existing(sha1Hex: sha1, using: client) else { return nil }
         await ledger.recordEarlier(sha1: sha1, for: id)
         return found
     }
@@ -156,8 +155,6 @@ struct LibraryItemUploader: Sendable {
         } catch ImmichError.serverError(400, _) {
             // The server denies knowing photos in the Locked Folder.
             return .locked
-        } catch ImmichError.forbidden, ImmichError.notFound {
-            return nil
         }
     }
 
