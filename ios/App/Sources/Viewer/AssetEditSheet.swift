@@ -30,19 +30,17 @@ struct AssetEditSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let item: TimelineItem
-    let asset: Asset?
-    let onSaved: () -> Void
+    let asset: Asset
+    /// Gets the photo in its new form, or nil when the server is still rendering it.
+    let onSaved: (Asset?) -> Void
 
     @State private var previewImage: UIImage?
-    @State private var fetchedAsset: Asset?
     @State private var rotationDegrees: Int = 0
     @State private var mirroredHorizontal = false
     @State private var mirroredVertical = false
     @State private var cropPreset: CropAspectPreset = .original
     @State private var hasServerEdits = false
     @State private var isSaving = false
-
-    private var details: Asset? { asset ?? fetchedAsset }
 
     private var plan: PhotoEditPlan {
         PhotoEditPlan(
@@ -220,18 +218,15 @@ struct AssetEditSheet: View {
         } catch {
             appState.showError(error)
         }
-        if asset == nil { fetchedAsset = try? await client.fetchAsset(id: item.id) }
         if let existing = try? await client.fetchAssetEdits(id: item.id) {
             hasServerEdits = !existing.edits.isEmpty
         }
     }
 
     private func applyEdits() async {
-        guard let account = appState.activeAccount,
-              let client = appState.activeClient
-        else { return }
+        guard let client = appState.activeClient else { return }
 
-        let size = details?.originalPixelSize
+        let size = asset.originalPixelSize
         // Without the real size the crop would cut out the wrong part.
         guard size != nil || plan.cropRatio == nil else {
             appState.showToast("The photo’s size is unknown, so it can’t be cropped.", icon: "exclamationmark.triangle.fill")
@@ -243,51 +238,34 @@ struct AssetEditSheet: View {
         defer { isSaving = false }
         do {
             _ = try await client.applyAssetEdits(id: item.id, edits: actions)
-            await waitForNewPreview(client: client)
-            await appState.imagePipeline.refreshAsset(item.id, accountID: account.id, client: client)
-            Haptics.success()
-            appState.notifyLibraryChanged()
-            appState.showToast("Edits saved", icon: "crop.rotate")
-            onSaved()
-            dismiss()
+            await finish(client: client, message: "Edits saved")
         } catch {
             Haptics.error()
             appState.showError(error)
         }
     }
 
-    /// The server renders the new preview in the background; loading it earlier would bring back the old one.
-    /// The edit itself is already saved, so a slow connection must not keep the editor open for long.
-    private func waitForNewPreview(client: ImmichClient) async {
-        let (id, old) = (item.id, details?.thumbhash ?? item.thumbhash)
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask {
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(500))
-                    if let current = try? await client.fetchAsset(id: id), current.thumbhash != old { return }
-                }
-            }
-            group.addTask { try? await Task.sleep(for: .seconds(10)) }
-            await group.next()
-            group.cancelAll()
-        }
+    /// The server renders the new picture in the background. The edit itself is already saved, so a slow server
+    /// must not keep the editor open for long.
+    private func finish(client: ImmichClient, message: String) async {
+        let old = asset.thumbhash
+        let fresh = await client.asset(item.id, changedWithin: .seconds(10)) { $0.thumbhash != old }
+        Haptics.success()
+        appState.showToast(
+            fresh == nil ? "\(message). The new picture will appear shortly." : message,
+            icon: "checkmark.circle.fill"
+        )
+        onSaved(fresh)
+        dismiss()
     }
 
     private func revertEdits() async {
-        guard let account = appState.activeAccount,
-              let client = appState.activeClient
-        else { return }
+        guard let client = appState.activeClient else { return }
         isSaving = true
         defer { isSaving = false }
         do {
             try await client.removeAssetEdits(id: item.id)
-            await waitForNewPreview(client: client)
-            await appState.imagePipeline.refreshAsset(item.id, accountID: account.id, client: client)
-            Haptics.success()
-            appState.notifyLibraryChanged()
-            appState.showToast("Reverted to original", icon: "arrow.uturn.backward")
-            onSaved()
-            dismiss()
+            await finish(client: client, message: "Reverted to original")
         } catch {
             Haptics.error()
             appState.showError(error)

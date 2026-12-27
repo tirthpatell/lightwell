@@ -6,9 +6,19 @@ import UniformTypeIdentifiers
 public enum UploadOutcome: Sendable, Equatable {
     case uploaded
     case duplicate
+    /// Was in the server's trash and has been taken out of it.
+    case restored(assetID: String)
+    /// Is in the server's trash and was left there.
+    case inTrash
 }
 
-/// Uploads a file that is already on disk, without ever holding it in memory.
+/// The server refuses every further file of this account.
+public struct QuotaExceededError: LocalizedError {
+    public var errorDescription: String? { "Your storage quota on the server is used up." }
+}
+
+/// Uploads a file that is already on disk, without ever holding it in memory. For files a person chose: one that is
+/// in the server's trash is restored.
 public enum MediaFileUploader {
     private static let chunkSize = 1 << 20
 
@@ -20,8 +30,12 @@ public enum MediaFileUploader {
         let upload = try prepare(fileURL: fileURL, metadata: metadata)
         defer { upload.discard() }
 
-        if try await existing(sha1Hex: upload.sha1Hex, using: client) != nil { return .duplicate }
-        let response = try await client.uploadAsset(upload)
+        if let match = try await existing(sha1Hex: upload.sha1Hex, using: client) {
+            guard match.isTrashed == true, let assetID = match.assetId else { return .duplicate }
+            _ = try await client.restoreAssets(ids: [assetID])
+            return .restored(assetID: assetID)
+        }
+        let response = try await client.send(upload)
         return response.status == "duplicate" ? .duplicate : .uploaded
     }
 
@@ -52,8 +66,25 @@ public enum MediaFileUploader {
         }
     }
 
+    /// For files without a date inside. Handing over a file gives the copy a new creation date, but often keeps the
+    /// date of the last change.
+    public static func creationDate(of fileURL: URL) -> Date {
+        let values = try? fileURL.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+        return [values?.creationDate, values?.contentModificationDate].compactMap { $0 }.min() ?? Date()
+    }
+
     public static func mimeType(forExtension ext: String, isVideo: Bool) -> String {
         UTType(filenameExtension: ext)?.preferredMIMEType ?? (isVideo ? "video/mp4" : "image/jpeg")
+    }
+}
+
+extension ImmichClient {
+    func send(_ upload: PreparedUpload) async throws -> UploadAssetResponse {
+        do {
+            return try await uploadAsset(upload)
+        } catch ImmichError.serverError(400, let message?) where message.localizedCaseInsensitiveContains("quota") {
+            throw QuotaExceededError()
+        }
     }
 }
 

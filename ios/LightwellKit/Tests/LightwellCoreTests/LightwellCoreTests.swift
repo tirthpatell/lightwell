@@ -101,6 +101,57 @@ struct LightwellCoreTests {
         #expect(toggled.item(at: 0)?.isFavorite == false)
     }
 
+    @Test("Memories are asked for by local date, and birthdays are not years ago")
+    func memories() async throws {
+        let transport = MockHTTPTransport { _ in
+            (200, Data(#"[{"id":"m1","type":"birthday","data":{"year":1990,"personName":"Mia"},"assets":[]},{"id":"m2","type":"on_this_day","data":{"year":2020},"assets":[]}]"#.utf8))
+        }
+        let client = ImmichClient(baseURL: URL(string: "https://photos.example.com")!, transport: transport)
+        // 03:30 UTC is still the evening before in Chicago.
+        let date = try #require(ImmichDateParser.parse("2026-12-26T03:30:00Z"))
+        let memories = try await client.fetchMemories(on: date, timeZone: try #require(TimeZone(identifier: "America/Chicago")))
+        #expect(await transport.captured.first?.url.query() == "for=2026-12-25")
+        #expect(memories[0].title == "Mia’s Birthday")
+        #expect(memories[0].subtitle == nil)
+        #expect(memories[1].title.hasSuffix("Years Ago"))
+        #expect(memories[1].subtitle == "2020")
+    }
+
+    @Test("Timeline filters ask for the right photos")
+    func timelineFilters() {
+        func query(_ filter: TimelineFilter) -> [String: String] {
+            Dictionary(uniqueKeysWithValues: filter.queryItems.map { ($0.name, $0.value ?? "") })
+        }
+        #expect(query(.album(id: "a", order: .asc))["order"] == "asc")
+        #expect(query(.album(id: "a"))["order"] == "desc")
+        #expect(TimelineFilter.album(id: "a", order: .asc).cacheKey != TimelineFilter.album(id: "a").cacheKey)
+        // The counts next to these lists include archived photos.
+        #expect(query(.favorites)["visibility"] == nil)
+        #expect(query(.tag(id: "t"))["visibility"] == nil)
+        #expect(query(.locked)["visibility"] == "locked")
+    }
+
+    @Test("Keeps owners and stacks when months are edited locally")
+    func bucketOwners() throws {
+        let json = #"{"id":["a","b"],"fileCreatedAt":["2026-12-06T16:15:00","2026-12-05T16:15:00"],"isFavorite":[true,false],"isImage":[true,true],"isTrashed":[false,false],"duration":[null,null],"thumbhash":[null,null],"ratio":[1,1],"livePhotoVideoId":[null,null],"ownerId":["me","you"],"stack":[null,["s","3"]]}"#
+        let payload = try JSONDecoder().decode(TimeBucketPayload.self, from: Data(json.utf8))
+        let left = try #require(payload.removing(["a"]).item(at: 0))
+        #expect(left.id == "b" && left.ownerID == "you" && left.stackID == "s" && left.stackCount == 3)
+        let restored = payload.updatingFavorite(true, for: ["a", "b"]).updatingFavorites(["b": false])
+        #expect(restored.item(at: 0)?.isFavorite == true && restored.item(at: 1)?.isFavorite == false)
+    }
+
+    @Test("Counts what a bulk request really did")
+    func bulkOutcome() {
+        let outcome = BulkOutcome([
+            BulkAssetActionResult(id: "1", success: true, error: nil),
+            BulkAssetActionResult(id: "2", success: false, error: "duplicate"),
+            BulkAssetActionResult(id: "3", success: false, error: "no_permission"),
+        ])
+        #expect(outcome.succeeded == 1 && outcome.alreadyThere == 1 && outcome.refused == 1)
+        #expect(counted(1, "item") == "1 item" && counted(2, "person", "people") == "2 people")
+    }
+
     @Test("Parses all Immich ISO-8601 date formats")
     func dateParsing() {
         #expect(ImmichDateParser.parse("2026-11-28T07:42:00.000Z") != nil)
@@ -554,5 +605,42 @@ struct LightwellCoreTests {
         #expect(editList[0]["action"] as? String == "rotate")
         #expect(editList[1]["action"] as? String == "mirror")
         #expect(editList[2]["action"] as? String == "crop")
+    }
+
+    @Test("Detected text reads line by line, whatever order the server sends")
+    func ocrReadingOrder() {
+        func box(_ text: String, x: Double, y: Double, height: Double = 0.04, tilt: Double = 0) -> AssetOCRBox {
+            AssetOCRBox(
+                id: text, assetId: "a", text: text, boxScore: nil, textScore: nil,
+                x1: x, y1: y, x2: x + 0.2, y2: y + tilt, x3: x + 0.2, y3: y + tilt + height, x4: x, y4: y + height
+            )
+        }
+
+        let receipt = [
+            box("#2026-1206", x: 0.1, y: 0.50),
+            box("580 JPY", x: 0.7, y: 0.31),
+            box("650 JPY", x: 0.7, y: 0.40),
+            box("OVER", x: 0.4, y: 0.405, tilt: 0.01),
+            box("KYOTO ROASTERS", x: 0.1, y: 0.10, height: 0.08),
+            box("LATTE", x: 0.1, y: 0.30),
+            box("  ", x: 0.1, y: 0.20),
+            box("RECEIPT", x: 0.1, y: 0.22),
+            box("POUR", x: 0.1, y: 0.40),
+        ]
+        #expect(receipt.readingOrderText == """
+        KYOTO ROASTERS
+        RECEIPT
+        LATTE 580 JPY
+        POUR OVER 650 JPY
+        #2026-1206
+        """)
+
+        let heading = [
+            box("small below", x: 0.6, y: 0.20),
+            box("BIG", x: 0.1, y: 0.10, height: 0.16),
+            box("small above", x: 0.6, y: 0.11),
+        ]
+        #expect(heading.readingOrderText == "small above\nBIG\nsmall below")
+        #expect([AssetOCRBox]().readingOrderText.isEmpty)
     }
 }

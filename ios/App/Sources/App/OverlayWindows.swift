@@ -99,8 +99,11 @@ private struct ToastOverlay: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
-                .background(.regularMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
                 .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
                 .padding(.horizontal, 20)
                 .padding(.bottom, 76)

@@ -103,6 +103,29 @@ public actor WidgetSnapshotStore {
         reloadWidgets()
     }
 
+    /// Takes single photos off the Home Screen; true when none are left.
+    @discardableResult
+    public func remove(_ assetIDs: Set<String>) -> Bool {
+        generation += 1
+        let manifest = rootDirectory.appending(path: "snapshots.json")
+        guard let data = try? Data(contentsOf: manifest),
+              let current = try? decoder.decode([WidgetPhotoSnapshot].self, from: data)
+        else { return true }
+        let kept = current.filter { !assetIDs.contains($0.id) }
+        guard kept.count != current.count else { return kept.isEmpty }
+        guard !kept.isEmpty, let encoded = try? encoder.encode(kept) else {
+            clear()
+            return true
+        }
+        let written = (try? manifest.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        try? encoded.write(to: manifest, options: .atomic)
+        // Keeps the date, so the next regular change is not put off.
+        if let written { try? FileManager.default.setAttributes([.modificationDate: written], ofItemAtPath: manifest.path) }
+        removeImages(except: Set(kept.map(\.imageFileName)))
+        reloadWidgets()
+        return false
+    }
+
     private func removeImages(except keep: Set<String>) {
         let files = (try? FileManager.default.contentsOfDirectory(at: rootDirectory, includingPropertiesForKeys: nil)) ?? []
         for file in files where file.pathExtension == "jpg" && !keep.contains(file.lastPathComponent) {

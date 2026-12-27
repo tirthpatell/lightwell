@@ -10,111 +10,49 @@ struct AlbumActivitySheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let album: Album
+    /// Called with a photo to show once this sheet has closed.
+    let onOpenPhoto: (TimelineItem) -> Void
 
     @State private var activities: [AlbumActivity] = []
-    @State private var stats = ActivityStatistics()
+    @State private var stats: ActivityStatistics?
     @State private var newComment = ""
     @State private var isLoading = true
+    @State private var loadError: String?
     @State private var isSending = false
     @State private var likeBounce = 0
+
+    private var isEnabled: Bool { album.isActivityEnabled != false }
+
+    /// The user's like of the album itself, not of a photo in it.
+    private var ownLike: AlbumActivity? {
+        activities.first {
+            $0.type == .like && $0.assetId == nil && $0.user.id == appState.activeAccount?.userID
+        }
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 List {
-                    Section {
-                        HStack(spacing: 14) {
-                            HStack(spacing: 5) {
-                                Image(systemName: "heart.fill")
-                                    .foregroundStyle(.pink)
-                                Text("\(stats.likes) \(stats.likes == 1 ? "Like" : "Likes")")
-                                    .foregroundStyle(.pink)
+                    if let stats {
+                        Section {
+                            summary(stats)
+                        } footer: {
+                            if !isEnabled {
+                                Text("Comments and likes are turned off for this album.")
                             }
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize()
-
-                            HStack(spacing: 5) {
-                                Image(systemName: "bubble.left.fill")
-                                    .foregroundStyle(.secondary)
-                                Text("\(stats.comments) \(stats.comments == 1 ? "Comment" : "Comments")")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                            .fixedSize()
-
-                            Spacer(minLength: 4)
-
-                            Button {
-                                Task { await sendLike() }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "heart.fill")
-                                    Text("Like")
-                                }
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.pink)
-                                .symbolEffect(.bounce, value: likeBounce)
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(.pink)
-                            .controlSize(.small)
-                            .fixedSize()
                         }
                     }
 
                     Section("Activity") {
-                        if isLoading && activities.isEmpty {
-                            HStack {
-                                Spacer()
-                                ProgressView()
-                                Spacer()
-                            }
-                        } else if activities.isEmpty {
-                            ContentUnavailableView(
-                                "No Activity Yet",
-                                systemImage: "bubble.left.and.bubble.right",
-                                description: Text("Comments and likes on \"\(album.albumName)\" will appear here.")
-                            )
-                            .listRowBackground(Color.clear)
-                        } else {
-                            ForEach(activities) { activity in
-                                AlbumActivityRow(activity: activity)
-                                    .swipeActions(edge: .trailing) {
-                                        if activity.user.id == appState.activeAccount?.userID {
-                                            Button("Delete", role: .destructive) {
-                                                Task { await deleteActivity(activity) }
-                                            }
-                                        }
-                                    }
-                            }
-                        }
+                        activityRows
                     }
                 }
 
-                Divider()
-
-                HStack(spacing: 10) {
-                    TextField("Add a comment…", text: $newComment, axis: .vertical)
-                        .lineLimit(1...3)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-
-                    Button {
-                        Task { await sendComment() }
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 32))
-                            .foregroundStyle(canSend ? Color.accentColor : Color.secondary)
-                    }
-                    .disabled(!canSend || isSending)
-                    .accessibilityLabel("Send Comment")
+                if isEnabled {
+                    Divider()
+                    commentField
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(.bar)
             }
             .navigationTitle("Album Activity")
             .navigationBarTitleDisplayMode(.inline)
@@ -129,6 +67,113 @@ struct AlbumActivitySheet: View {
         }
     }
 
+    private func summary(_ stats: ActivityStatistics) -> some View {
+        HStack(spacing: 14) {
+            HStack(spacing: 5) {
+                Image(systemName: "heart.fill")
+                Text(counted(stats.likes, "Like"))
+            }
+            .foregroundStyle(.pink)
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize()
+
+            HStack(spacing: 5) {
+                Image(systemName: "bubble.left.fill")
+                Text(counted(stats.comments, "Comment"))
+            }
+            .foregroundStyle(.secondary)
+            .font(.subheadline.weight(.medium))
+            .lineLimit(1)
+            .fixedSize()
+
+            Spacer(minLength: 4)
+
+            if isEnabled {
+                Button {
+                    Task { await toggleLike() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: ownLike == nil ? "heart" : "heart.fill")
+                        Text(ownLike == nil ? "Like" : "Liked")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.pink)
+                    .symbolEffect(.bounce, value: likeBounce)
+                }
+                .buttonStyle(.bordered)
+                .tint(.pink)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(isSending || isLoading)
+                .accessibilityLabel(ownLike == nil ? "Like Album" : "Remove Like")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var activityRows: some View {
+        if isLoading && activities.isEmpty {
+            HStack {
+                Spacer()
+                ProgressView()
+                Spacer()
+            }
+        } else if let loadError, activities.isEmpty {
+            ContentUnavailableView {
+                Label("Unable to Load", systemImage: "wifi.exclamationmark")
+            } description: {
+                Text(loadError)
+            } actions: {
+                Button("Try Again") { Task { await loadActivities() } }
+            }
+            .listRowBackground(Color.clear)
+        } else if activities.isEmpty {
+            ContentUnavailableView(
+                "No Activity Yet",
+                systemImage: "bubble.left.and.bubble.right",
+                description: Text("Comments and likes on “\(album.albumName)” will appear here.")
+            )
+            .listRowBackground(Color.clear)
+        } else {
+            ForEach(activities) { activity in
+                AlbumActivityRow(activity: activity) { assetID in
+                    Task { await openPhoto(assetID) }
+                }
+                .swipeActions(edge: .trailing) {
+                    if activity.user.id == appState.activeAccount?.userID {
+                        Button("Delete", role: .destructive) {
+                            Task { await deleteActivity(activity) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var commentField: some View {
+        HStack(spacing: 10) {
+            TextField("Add a comment…", text: $newComment, axis: .vertical)
+                .lineLimit(1...3)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+            Button {
+                Task { await sendComment() }
+            } label: {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 32))
+                    .foregroundStyle(canSend ? Color.accentColor : Color.secondary)
+            }
+            .disabled(!canSend || isSending)
+            .accessibilityLabel("Send Comment")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+
     private var canSend: Bool {
         !newComment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -136,11 +181,29 @@ struct AlbumActivitySheet: View {
     private func loadActivities() async {
         guard let client = appState.activeClient else { return }
         isLoading = true
+        loadError = nil
         defer { isLoading = false }
-        async let listTask = try? client.fetchActivities(albumID: album.id)
-        async let statsTask = try? client.fetchActivityStatistics(albumID: album.id)
-        if let list = await listTask { activities = list }
-        if let st = await statsTask { stats = st }
+        do {
+            async let list = client.fetchActivities(albumID: album.id)
+            async let statistics = client.fetchActivityStatistics(albumID: album.id)
+            let (loadedActivities, loadedStatistics) = try await (list, statistics)
+            activities = loadedActivities
+            stats = loadedStatistics
+        } catch is CancellationError {
+        } catch {
+            loadError = error.localizedDescription
+        }
+    }
+
+    private func openPhoto(_ assetID: String) async {
+        guard let client = appState.activeClient else { return }
+        do {
+            onOpenPhoto(TimelineItem(asset: try await client.fetchAsset(id: assetID)))
+            dismiss()
+        } catch {
+            Haptics.error()
+            appState.showError(error)
+        }
     }
 
     private func sendComment() async {
@@ -155,18 +218,24 @@ struct AlbumActivitySheet: View {
             )
             withAnimation(.snappy) {
                 activities.append(created)
-                stats = ActivityStatistics(comments: stats.comments + 1, likes: stats.likes)
                 newComment = ""
             }
             Haptics.success()
+            await refreshStatistics(client)
         } catch {
             Haptics.error()
             appState.showError(error)
         }
     }
 
-    private func sendLike() async {
+    private func toggleLike() async {
         guard let client = appState.activeClient else { return }
+        if let ownLike {
+            await deleteActivity(ownLike)
+            return
+        }
+        isSending = true
+        defer { isSending = false }
         likeBounce += 1
         Haptics.favorite(added: true)
         do {
@@ -174,11 +243,10 @@ struct AlbumActivitySheet: View {
                 CreateActivityRequest(albumId: album.id, type: .like)
             )
             // The server returns the existing like when there is one.
-            guard !activities.contains(where: { $0.id == created.id }) else { return }
-            withAnimation(.snappy) {
-                activities.append(created)
-                stats = ActivityStatistics(comments: stats.comments, likes: stats.likes + 1)
+            if !activities.contains(where: { $0.id == created.id }) {
+                withAnimation(.snappy) { activities.append(created) }
             }
+            await refreshStatistics(client)
         } catch {
             Haptics.error()
             appState.showError(error)
@@ -187,26 +255,29 @@ struct AlbumActivitySheet: View {
 
     private func deleteActivity(_ activity: AlbumActivity) async {
         guard let client = appState.activeClient else { return }
+        isSending = true
+        defer { isSending = false }
         Haptics.warning()
         do {
             try await client.deleteActivity(id: activity.id)
             withAnimation(.snappy) {
                 activities.removeAll { $0.id == activity.id }
             }
-            if let st = try? await client.fetchActivityStatistics(albumID: album.id) {
-                stats = st
-            }
+            await refreshStatistics(client)
         } catch {
             Haptics.error()
             appState.showError(error)
         }
     }
-}
 
-// MARK: - Shared Links Manager
+    private func refreshStatistics(_ client: ImmichClient) async {
+        if let fresh = try? await client.fetchActivityStatistics(albumID: album.id) { stats = fresh }
+    }
+}
 
 private struct AlbumActivityRow: View {
     let activity: AlbumActivity
+    let onOpenPhoto: (String) -> Void
 
     private var initialLetter: String {
         let first = activity.user.displayName.first.map(String.init) ?? "?"
@@ -236,7 +307,7 @@ private struct AlbumActivityRow: View {
                     }
                 }
                 if activity.type == .like {
-                    Label("Liked this album", systemImage: "heart.fill")
+                    Label(activity.assetId == nil ? "Liked this album" : "Liked a photo", systemImage: "heart.fill")
                         .font(.subheadline)
                         .foregroundStyle(.pink)
                 } else if let text = activity.comment {
@@ -244,10 +315,24 @@ private struct AlbumActivityRow: View {
                         .font(.subheadline)
                 }
             }
+
+            if let assetID = activity.assetId {
+                Button {
+                    onOpenPhoto(assetID)
+                } label: {
+                    AsyncAssetImage(resourceID: assetID, variant: .thumbnail, thumbhash: nil, maxPixelSize: 160)
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Show Photo")
+            }
         }
         .padding(.vertical, 4)
     }
 }
+
+// MARK: - Shared Links Manager
 
 struct SharedLinksView: View {
     @Environment(AppState.self) private var appState
@@ -257,11 +342,13 @@ struct SharedLinksView: View {
     var body: some View {
         Group {
             if appState.sharedLinks.isEmpty {
-                ContentUnavailableView(
-                    "No Shared Links",
-                    systemImage: "link",
-                    description: Text("Links you create for albums or individual photos will appear here.")
-                )
+                ListPlaceholder(list: .sharedLinks) {
+                    ContentUnavailableView(
+                        "No Shared Links",
+                        systemImage: "link",
+                        description: Text("Links you create for albums or individual photos will appear here.")
+                    )
+                }
             } else {
                 List {
                     ForEach(appState.sharedLinks) { link in
@@ -287,20 +374,12 @@ struct SharedLinksView: View {
                                     .font(.headline)
                                     .lineLimit(1)
 
-                                HStack(spacing: 8) {
-                                    Text(link.type == "ALBUM" ? "Album" : "Photo")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                    if link.allowDownload {
-                                        Label("Download", systemImage: "arrow.down.circle")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    if link.allowUpload {
-                                        Label("Upload", systemImage: "arrow.up.circle")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
+                                Text(details(of: link))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+
+                                if link.expirationDate != nil || link.hasPassword {
+                                    restrictions(of: link)
                                 }
                             }
 
@@ -314,6 +393,7 @@ struct SharedLinksView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .disabled(link.isExpired)
                             .accessibilityLabel("Copy Link")
                         }
                         .padding(.vertical, 4)
@@ -351,11 +431,37 @@ struct SharedLinksView: View {
         }
     }
 
+    private func details(of link: SharedLink) -> String {
+        var parts = [link.type == "ALBUM" ? "Album" : "Photos"]
+        if link.allowDownload { parts.append("Download") }
+        if link.allowUpload { parts.append("Upload") }
+        return parts.joined(separator: " • ")
+    }
+
+    private func restrictions(of link: SharedLink) -> some View {
+        HStack(spacing: 8) {
+            if link.isExpired {
+                Label("Expired", systemImage: "clock.badge.exclamationmark")
+                    .foregroundStyle(.red)
+            } else if let date = link.expirationDate {
+                Label("Expires \(date.formatted(date: .abbreviated, time: .omitted))", systemImage: "clock")
+            }
+            if link.hasPassword {
+                Label("Password", systemImage: "lock")
+            }
+        }
+        // Lists give label icons a wide column of their own.
+        .labelStyle(.titleOnly)
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+    }
+
     private func copyLink(_ link: SharedLink) {
         guard let url = appState.publicShareURL(for: link) else { return }
         UIPasteboard.general.string = url.absoluteString
         Haptics.success()
-        appState.showToast("Share link copied", icon: "link")
+        appState.showToast(link.hasPassword ? "Link copied. It asks for a password." : "Share link copied", icon: "link")
     }
 
     private func revoke(_ link: SharedLink) async {
@@ -379,15 +485,12 @@ struct DuplicatesView: View {
     @Environment(AppState.self) private var appState
 
     @State private var processingGroupID: String?
+    @State private var groupToResolve: DuplicateGroup?
 
     var body: some View {
         Group {
             if appState.duplicates.isEmpty {
-                ContentUnavailableView(
-                    "No Duplicates Found",
-                    systemImage: "sparkles.rectangle.stack",
-                    description: Text("Your Immich server has not detected any duplicate photos or videos.")
-                )
+                ListPlaceholder(list: .duplicates) { noDuplicates }
             } else {
                 List {
                     ForEach(appState.duplicates) { group in
@@ -445,19 +548,19 @@ struct DuplicatesView: View {
                             let trashCandidates = group.assets.filter { !keepSet.contains($0.id) }
                             if !trashCandidates.isEmpty {
                                 Button(role: .destructive) {
-                                    Task { await trashDuplicates(trashCandidates.map(\.id), groupID: group.id) }
+                                    groupToResolve = group
                                 } label: {
                                     HStack {
                                         if processingGroupID == group.id {
                                             ProgressView().controlSize(.small)
                                         }
                                         Label(
-                                            "Keep Best & Trash \(trashCandidates.count) Duplicate\(trashCandidates.count == 1 ? "" : "s")",
+                                            "Keep Best & \(appState.isTrashEnabled ? "Trash" : "Delete") \(counted(trashCandidates.count, "Duplicate"))…",
                                             systemImage: "trash"
                                         )
                                     }
                                 }
-                                .disabled(processingGroupID == group.id)
+                                .disabled(processingGroupID != nil)
                             }
                         } header: {
                             Text("\(group.assets.count) Similar Items")
@@ -470,19 +573,102 @@ struct DuplicatesView: View {
         .refreshable {
             await appState.refreshActiveAccountMetadata()
         }
+        .confirmationDialog(
+            "Keep the Best Copy?",
+            isPresented: Binding(
+                get: { groupToResolve != nil },
+                set: { if !$0 { groupToResolve = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: groupToResolve
+        ) { group in
+            Button(appState.isTrashEnabled ? "Move Others to Trash" : "Delete Others Permanently", role: .destructive) {
+                Task { await resolve(group) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { group in
+            Text(explanation(for: group))
+        }
     }
 
-    private func trashDuplicates(_ ids: [String], groupID: String) async {
-        guard let client = appState.activeClient else { return }
-        processingGroupID = groupID
+    private var noDuplicates: some View {
+        let isOff = appState.hasLoadedFeatures && !appState.serverFeatures.duplicateDetection
+        return ContentUnavailableView(
+            isOff ? "Duplicate Detection Is Off" : "No Duplicates Found",
+            systemImage: "sparkles.rectangle.stack",
+            description: Text(
+                isOff
+                    ? "Your Immich server does not look for duplicates. Its administrator can turn this on."
+                    : "Your Immich server has not detected any duplicate photos or videos."
+            )
+        )
+    }
+
+    private func explanation(for group: DuplicateGroup) -> String {
+        let count = group.assets.count - group.keepAssetIDs.count
+        let subject = count == 1 ? "The other copy" : "The other \(count) copies"
+        var text = appState.isTrashEnabled
+            ? "\(subject) will be moved to Trash."
+            : "\(subject) will be deleted permanently and can’t be restored."
+        // The server merges only into a single kept photo, and the most private visibility wins.
+        guard group.keepAssetIDs.count == 1 else { return text }
+        text += " The kept one takes over their albums, favorite, tags, rating, caption and location."
+        if archivesKept(group) { text += " It will also be archived, because one of the copies is." }
+        return text
+    }
+
+    private func archivesKept(_ group: DuplicateGroup) -> Bool {
+        let archived = Set(group.assets.filter { $0.effectiveVisibility == .archive }.map(\.id))
+        return group.keepAssetIDs.count == 1 && !archived.isEmpty && archived.isDisjoint(with: group.keepAssetIDs)
+    }
+
+    private func resolve(_ group: DuplicateGroup) async {
+        guard let client = appState.activeClient, let accountID = appState.activeAccount?.id else { return }
+        processingGroupID = group.id
         defer { processingGroupID = nil }
         Haptics.warning()
         do {
-            try await client.deleteAssets(ids: ids, force: false)
+            // A copy may have been deleted elsewhere since this list was loaded.
+            let current = try await client.fetchDuplicates()
+            guard appState.activeAccount?.id == accountID else { return }
+            guard let fresh = current.first(where: { $0.id == group.id }),
+                  Set(fresh.assets.map(\.id)) == Set(group.assets.map(\.id)),
+                  fresh.keepAssetIDs == group.keepAssetIDs,
+                  explanation(for: fresh) == explanation(for: group)
+            else {
+                appState.duplicates = current
+                Haptics.error()
+                appState.showToast("These copies have changed. Please check them again.", icon: "exclamationmark.triangle.fill")
+                return
+            }
+
+            let trash = group.assets.map(\.id).filter { !group.keepAssetIDs.contains($0) }
+            let results = try await client.resolveDuplicates(
+                ResolveDuplicatesRequest(duplicateID: group.id, keep: Array(group.keepAssetIDs), trash: trash)
+            )
+            guard appState.activeAccount?.id == accountID else { return }
+            // The server answers 200 even when it refused.
+            guard results.first?.success == true else {
+                throw ImmichError.rejected("The server couldn’t merge these copies.")
+            }
             Haptics.success()
-            appState.duplicates.removeAll { $0.id == groupID }
-            appState.notifyLibraryChanged()
-            appState.showToast("Moved \(ids.count) duplicate\(ids.count == 1 ? "" : "s") to Trash", icon: "trash.fill")
+            appState.duplicates.removeAll { $0.id == group.id }
+            appState.libraryChanged(appState.isTrashEnabled ? .trashed : .deleted, assetIDs: trash)
+            if archivesKept(fresh) {
+                Task {
+                    // Two changes in one frame would reach other screens as one.
+                    try? await Task.sleep(for: .milliseconds(100))
+                    if appState.activeAccount?.id == accountID {
+                        appState.libraryChanged(.visibility(.archive), assetIDs: fresh.keepAssetIDs)
+                    }
+                }
+            }
+            appState.showToast(
+                appState.isTrashEnabled
+                    ? "Moved \(counted(trash.count, "duplicate")) to Trash"
+                    : "Deleted \(counted(trash.count, "duplicate"))",
+                icon: "trash.fill"
+            )
         } catch {
             Haptics.error()
             appState.showError(error)
@@ -501,29 +687,31 @@ struct TagsView: View {
     var body: some View {
         Group {
             if appState.tags.isEmpty {
-                ContentUnavailableView {
-                    Label("No Tags", systemImage: "tag")
-                } description: {
-                    Text("Create tags to organize your photos across albums and dates.")
-                } actions: {
-                    Button("New Tag") { showCreateTag = true }
-                        .buttonStyle(.borderedProminent)
+                ListPlaceholder(list: .tags) {
+                    ContentUnavailableView {
+                        Label("No Tags", systemImage: "tag")
+                    } description: {
+                        Text("Create tags to organize your photos across albums and dates.")
+                    } actions: {
+                        Button("New Tag") { showCreateTag = true }
+                            .buttonStyle(.borderedProminent)
+                    }
                 }
             } else {
                 List(appState.tags) { tag in
                     NavigationLink {
                         TimelineScreen(
-                            title: tag.name,
+                            title: tag.displayName,
                             filter: .tag(id: tag.id),
                             emptyIcon: "tag",
                             emptyTitle: "No Tagged Photos",
-                            emptyMessage: "Photos tagged with \"\(tag.name)\" will appear here."
+                            emptyMessage: "Photos tagged with “\(tag.displayName)” will appear here."
                         )
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "tag.fill")
                                 .foregroundStyle(Color(hex: tag.color) ?? Color.accentColor)
-                            Text(tag.name)
+                            Text(tag.displayName)
                                 .font(.body)
                             Spacer()
                         }
@@ -551,18 +739,25 @@ struct TagsView: View {
                 Task { await createTag() }
             }
             Button("Cancel", role: .cancel) { newTagName = "" }
+        } message: {
+            Text("Use a slash to put a tag inside another one, as in Trips/Paris.")
         }
     }
 
     private func createTag() async {
-        let trimmed = newTagName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let client = appState.activeClient else { return }
+        let value = newTagName.split(separator: "/")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "/")
+        guard !value.isEmpty, let client = appState.activeClient else { return }
+        let existed = appState.tags.contains { $0.value == value }
         do {
-            _ = try await client.createTag(CreateTagRequest(name: trimmed))
+            let created = try await client.upsertTags([value])
             newTagName = ""
             Haptics.success()
+            let name = created.first?.displayName ?? value
+            appState.showToast(existed ? "“\(name)” already exists" : "Created tag “\(name)”", icon: "tag.fill")
             await appState.refreshActiveAccountMetadata()
-            appState.showToast("Created tag \"\(trimmed)\"", icon: "tag.fill")
         } catch {
             Haptics.error()
             appState.showError(error)
@@ -624,18 +819,20 @@ struct PersonDetailScreen: View {
                 Task { await saveRename() }
             }
             Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Leave the field empty to remove the name.")
         }
     }
 
     private func saveRename() async {
         let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let client = appState.activeClient else { return }
+        guard trimmed != (displayName == "Unnamed" ? "" : displayName), let client = appState.activeClient else { return }
         do {
             let updated = try await client.updatePerson(id: person.id, payload: UpdatePersonRequest(name: trimmed))
             displayName = updated.displayName
             Haptics.success()
+            appState.showToast(trimmed.isEmpty ? "Name removed" : "Renamed to \(updated.displayName)")
             await appState.refreshActiveAccountMetadata()
-            appState.showToast("Renamed to \(updated.displayName)")
         } catch {
             Haptics.error()
             appState.showError(error)

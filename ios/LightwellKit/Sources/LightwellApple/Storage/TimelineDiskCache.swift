@@ -190,6 +190,76 @@ public actor TimelineDiskCache {
         }
     }
 
+    /// Takes photos out of every stored list: what was locked or deleted must leave no trace here.
+    public func removeAssets(_ ids: Set<String>, accountID: UUID) {
+        guard let db else { return }
+        var affected: [(filterKey: String, month: String, payload: TimeBucketPayload)] = []
+        var seen: Set<String> = []
+        for id in ids {
+            let sql = """
+            SELECT filter_key, time_bucket, payload FROM bucket_payloads
+            WHERE account_id = ? AND instr(payload, CAST(? AS BLOB)) > 0;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            bindText(stmt, index: 1, value: accountID.uuidString)
+            bindText(stmt, index: 2, value: id)
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let key = sqlite3_column_text(stmt, 0).map({ String(cString: $0) }),
+                      let month = sqlite3_column_text(stmt, 1).map({ String(cString: $0) }),
+                      seen.insert(key + "|" + month).inserted,
+                      let bytes = sqlite3_column_blob(stmt, 2),
+                      let payload = try? decoder.decode(
+                          TimeBucketPayload.self,
+                          from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 2)))
+                      )
+                else { continue }
+                affected.append((key, month, payload))
+            }
+            sqlite3_finalize(stmt)
+        }
+        for (filterKey, month, payload) in affected {
+            let remaining = payload.removing(ids)
+            guard remaining.count != payload.count, let data = try? encoder.encode(remaining) else { continue }
+            var stmt: OpaquePointer?
+            let sql = "UPDATE bucket_payloads SET payload = ? WHERE account_id = ? AND filter_key = ? AND time_bucket = ?;"
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            bindBlob(stmt, index: 1, data: data)
+            bindText(stmt, index: 2, value: accountID.uuidString)
+            bindText(stmt, index: 3, value: filterKey)
+            bindText(stmt, index: 4, value: month)
+            sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
+            lowerCount(of: month, to: remaining.count, accountID: accountID, filterKey: filterKey)
+        }
+    }
+
+    private func lowerCount(of month: String, to count: Int, accountID: UUID, filterKey: String) {
+        var stmt: OpaquePointer?
+        let select = "SELECT payload FROM bucket_lists WHERE account_id = ? AND filter_key = ?;"
+        guard sqlite3_prepare_v2(db, select, -1, &stmt, nil) == SQLITE_OK else { return }
+        bindText(stmt, index: 1, value: accountID.uuidString)
+        bindText(stmt, index: 2, value: filterKey)
+        var stored: Data?
+        if sqlite3_step(stmt) == SQLITE_ROW, let bytes = sqlite3_column_blob(stmt, 0) {
+            stored = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
+        }
+        sqlite3_finalize(stmt)
+        guard let stored, let buckets = try? decoder.decode([TimeBucketSummary].self, from: stored) else { return }
+        let changed = buckets.compactMap { bucket in
+            guard bucket.timeBucket == month else { return bucket }
+            return count > 0 ? TimeBucketSummary(timeBucket: month, count: count) : nil
+        }
+        guard let data = try? encoder.encode(changed) else { return }
+        let update = "UPDATE bucket_lists SET payload = ? WHERE account_id = ? AND filter_key = ?;"
+        guard sqlite3_prepare_v2(db, update, -1, &stmt, nil) == SQLITE_OK else { return }
+        bindBlob(stmt, index: 1, data: data)
+        bindText(stmt, index: 2, value: accountID.uuidString)
+        bindText(stmt, index: 3, value: filterKey)
+        sqlite3_step(stmt)
+        sqlite3_finalize(stmt)
+    }
+
     public func purgeAccount(_ accountID: UUID) {
         guard let db else { return }
         for table in ["bucket_lists", "bucket_payloads"] {

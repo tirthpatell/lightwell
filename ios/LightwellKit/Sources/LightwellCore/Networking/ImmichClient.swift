@@ -436,6 +436,10 @@ public actor ImmichClient {
         try await withUpdateMethod { try await requestVoid($0, path: "assets", body: update) }
     }
 
+    public func resolveDuplicates(_ payload: ResolveDuplicatesRequest) async throws -> [BulkAssetActionResult] {
+        try await request("POST", path: "duplicates/resolve", body: payload)
+    }
+
     /// Immich v3 updates assets and people with `PUT`; v4 documents `PATCH` and only keeps `PUT` as an alias.
     private func withUpdateMethod<T>(_ send: (String) async throws -> T) async throws -> T {
         do {
@@ -573,10 +577,6 @@ public actor ImmichClient {
         try await request("GET", path: "search/explore")
     }
 
-    public func fetchCities() async throws -> [Asset] {
-        try await request("GET", path: "search/cities")
-    }
-
     public func fetchSearchSuggestions(
         type: SearchSuggestionType,
         country: String? = nil,
@@ -597,6 +597,7 @@ public actor ImmichClient {
         try await request("GET", path: "assets/\(id)/ocr")
     }
 
+    /// Includes archived files, but never those of the Locked Folder, which the server adds while it is unlocked.
     public func fetchLargeAssets(size: Int = 50, minFileSize: Int64? = nil) async throws -> [Asset] {
         var items = [
             URLQueryItem(name: "size", value: "\(size)"),
@@ -604,7 +605,8 @@ public actor ImmichClient {
         if let minFileSize {
             items.append(URLQueryItem(name: "minFileSize", value: "\(minFileSize)"))
         }
-        return try await request("POST", path: "search/large-assets", queryItems: items)
+        let assets: [Asset] = try await request("POST", path: "search/large-assets", queryItems: items)
+        return assets.filter { $0.effectiveVisibility != .locked }
     }
 
     // MARK: - Locked Folder / Elevated Session
@@ -621,11 +623,20 @@ public actor ImmichClient {
         )
     }
 
+    public func createPinCode(_ pinCode: String) async throws {
+        try await requestVoid("POST", path: "auth/pin-code", body: CreatePinCodeRequest(pinCode: pinCode))
+    }
+
     public func lockSession() async throws {
         try await requestVoid("POST", path: "auth/session/lock")
     }
 
     // MARK: - Stacks
+
+    public func fetchStacks(primaryAssetID: String? = nil) async throws -> [PhotoStack] {
+        let items = primaryAssetID.map { [URLQueryItem(name: "primaryAssetId", value: $0)] } ?? []
+        return try await request("GET", path: "stacks", queryItems: items)
+    }
 
     public func fetchStack(id: String) async throws -> PhotoStack {
         try await request("GET", path: "stacks/\(id)")
@@ -633,6 +644,11 @@ public actor ImmichClient {
 
     public func createStack(assetIDs: [String]) async throws -> PhotoStack {
         try await request("POST", path: "stacks", body: CreateStackRequest(assetIds: assetIDs))
+    }
+
+    /// The primary photo is the one the timeline shows.
+    public func updateStack(id: String, primaryAssetID: String) async throws -> PhotoStack {
+        try await request("PUT", path: "stacks/\(id)", body: UpdateStackRequest(primaryAssetId: primaryAssetID))
     }
 
     public func deleteStack(id: String) async throws {
@@ -650,14 +666,21 @@ public actor ImmichClient {
         )
     }
 
-    public func fetchMemories() async throws -> [Memory] {
-        // The server compares the viewer's wall-clock time, written as if it were UTC.
-        let wallClock = Date().addingTimeInterval(TimeInterval(TimeZone.current.secondsFromGMT()))
-        return try await request(
-            "GET",
-            path: "memories",
-            queryItems: [URLQueryItem(name: "for", value: ImmichDateParser.iso8601String(from: wallClock))]
-        )
+    public func fetchAllPeople() async throws -> [Person] {
+        var people: [Person] = []
+        for page in 1...40 {
+            let response = try await fetchPeople(page: page, size: 500)
+            people += response.people
+            if response.hasNextPage != true || response.people.isEmpty { break }
+        }
+        return people
+    }
+
+    /// The server accepts only a plain date here, the phone's local one.
+    public func fetchMemories(on date: Date = Date(), timeZone: TimeZone = .current) async throws -> [Memory] {
+        let wallClock = date.addingTimeInterval(TimeInterval(timeZone.secondsFromGMT(for: date)))
+        let day = String(ImmichDateParser.iso8601String(from: wallClock).prefix(10))
+        return try await request("GET", path: "memories", queryItems: [URLQueryItem(name: "for", value: day)])
     }
 
     public func fetchMapMarkers(isFavorite: Bool? = nil) async throws -> [MapMarker] {
@@ -730,12 +753,17 @@ public actor ImmichClient {
         )
     }
 
-    public func fetchTags() async throws -> [Tag] {
-        try await request("GET", path: "tags")
+    public func updatePartner(id: String, inTimeline: Bool) async throws -> Partner {
+        try await request("PUT", path: "partners/\(id)", body: UpdatePartnerRequest(inTimeline: inTimeline))
     }
 
-    public func createTag(_ payload: CreateTagRequest) async throws -> Tag {
-        try await request("POST", path: "tags", body: payload)
+    /// Creates missing tags; "Trips/Paris" also creates its parent.
+    public func upsertTags(_ values: [String]) async throws -> [Tag] {
+        try await request("PUT", path: "tags", body: UpsertTagsRequest(tags: values))
+    }
+
+    public func fetchTags() async throws -> [Tag] {
+        try await request("GET", path: "tags")
     }
 
     public func tagAssets(tagID: String, assetIDs: [String]) async throws -> [BulkAssetActionResult] {

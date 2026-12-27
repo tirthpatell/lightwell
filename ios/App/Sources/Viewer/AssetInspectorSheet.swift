@@ -5,27 +5,48 @@ import SwiftUI
 
 /// EXIF, camera, description, people, and MapKit location inspector sheet.
 struct AssetInspectorSheet: View {
+    private enum Page: Hashable { case tags }
+
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
 
     let item: TimelineItem
     let asset: Asset?
+    /// Shown instead of the asset's own date and place while the server still works on them.
+    let entered: EnteredMetadata?
+    /// False for other people's photos and for those in the Trash.
+    let canEdit: Bool
+    /// Fetches the details and hands them to the viewer, which passes them back in `asset`.
+    let loadDetails: () async throws -> Void
     let onAssetUpdated: (Asset) -> Void
+    let onMetadataEntered: (Asset, EnteredMetadata) -> Void
+    let onTagsChanged: () async -> Void
 
-    @State private var descriptionText = ""
-    @State private var isSavingDescription = false
-    @State private var hasInitializedDescription = false
-    @State private var ocrBoxes: [AssetOCRBox] = []
-    @State private var currentRating: Int = 0
+    /// What was typed; nil while the caption is untouched.
+    @State private var captionDraft: String?
+    @State private var isSavingCaption = false
+    @State private var captionError: String?
+    @State private var ocrText = ""
+    /// The tapped rating while it is being saved.
+    @State private var savingRating: Int?
+    @State private var loadError: String?
     @State private var showEditDateLocation = false
+
+    private var savedCaption: String { asset?.exifInfo?.description ?? "" }
+    private var hasUnsavedCaption: Bool { captionDraft.map { $0 != savedCaption } ?? false }
+    private var visiblePeople: [Person] { asset?.people?.filter { $0.isHidden != true } ?? [] }
 
     var body: some View {
         NavigationStack {
             List {
                 dateAndFileSection
-                ratingSection
-                descriptionSection
-                if !ocrBoxes.isEmpty {
+                if asset == nil {
+                    detailsPlaceholder
+                } else {
+                    ratingSection
+                    captionSection
+                }
+                if !ocrText.isEmpty {
                     ocrSection
                 }
                 if let exif = asset?.exifInfo, exif.cameraSummary != nil || !exif.exposureSpecs.isEmpty {
@@ -34,48 +55,86 @@ struct AssetInspectorSheet: View {
                 if let exif = asset?.exifInfo, exif.hasCoordinates,
                    let lat = exif.latitude, let lon = exif.longitude
                 {
-                    locationSection(lat: lat, lon: lon, title: exif.locationSummary)
+                    locationSection(lat: lat, lon: lon, title: entered.placeName(or: exif.locationSummary))
                 }
-                if let people = asset?.people, !people.isEmpty {
-                    peopleSection(people)
+                if !visiblePeople.isEmpty {
+                    peopleSection(visiblePeople)
                 }
-                if !appState.tags.isEmpty || !(asset?.tags ?? []).isEmpty {
-                    tagsSection
-                }
+                tagsSection
+            }
+            .navigationDestination(for: Page.self) { _ in
+                AssetTagsPage(assetID: item.id, assigned: asset?.tags ?? [], onChanged: onTagsChanged)
             }
             .navigationTitle("Info")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Adjust") {
-                        Haptics.selection()
-                        showEditDateLocation = true
+                if canEdit, asset != nil {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("Adjust") {
+                            Haptics.selection()
+                            showEditDateLocation = true
+                        }
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button("Done") {
+                        Task { if await saveCaption() { dismiss() } }
+                    }
+                    .disabled(isSavingCaption)
                 }
             }
             .sheet(isPresented: $showEditDateLocation) {
-                EditDateLocationSheet(item: item, asset: asset) { updated in
-                    onAssetUpdated(updated)
+                if let asset {
+                    EditDateLocationSheet(asset: asset, entered: entered, onSaved: onMetadataEntered)
                 }
             }
-            .onAppear {
-                if !hasInitializedDescription {
-                    descriptionText = asset?.exifInfo?.description ?? ""
-                    currentRating = asset?.exifInfo?.rating ?? 0
-                    hasInitializedDescription = true
+            .alert(
+                "Caption Not Saved",
+                isPresented: Binding(get: { captionError != nil }, set: { if !$0 { captionError = nil } })
+            ) {
+                Button("Discard Caption", role: .destructive) {
+                    captionDraft = nil
                 }
-            }
-            .onChange(of: asset?.id) { _, _ in
-                descriptionText = asset?.exifInfo?.description ?? ""
-                currentRating = asset?.exifInfo?.rating ?? 0
+                Button("Keep Editing", role: .cancel) {}
+            } message: {
+                Text(captionError ?? "")
             }
             .task(id: item.id) {
+                if asset == nil { await loadMissingDetails() }
+            }
+            .task(id: item.id) {
+                ocrText = ""
                 guard let client = appState.activeClient else { return }
-                if let boxes = try? await client.fetchAssetOCR(id: item.id) {
-                    ocrBoxes = boxes.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                ocrText = (try? await client.fetchAssetOCR(id: item.id))?.readingOrderText ?? ""
+            }
+        }
+        .interactiveDismissDisabled(hasUnsavedCaption)
+    }
+
+    private func loadMissingDetails() async {
+        loadError = nil
+        do {
+            try await loadDetails()
+        } catch {
+            if !(error is CancellationError) { loadError = error.localizedDescription }
+        }
+    }
+
+    private var detailsPlaceholder: some View {
+        Section {
+            if let loadError {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Details Not Loaded")
+                    Text(loadError)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Button("Try Again") { Task { await loadMissingDetails() } }
+            } else {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Loading Details…")
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -83,7 +142,7 @@ struct AssetInspectorSheet: View {
 
     private var dateAndFileSection: some View {
         Section {
-            if let date = asset?.captureDate ?? item.captureDate {
+            if let date = entered?.date ?? asset?.captureDate ?? item.captureDate {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(date.wallClockFormatted(date: .complete, time: .shortened))
                         .font(.headline)
@@ -102,7 +161,7 @@ struct AssetInspectorSheet: View {
 
             if let w = asset?.pixelWidth, let h = asset?.pixelHeight, w > 0, h > 0 {
                 let mp = Double(w * h) / 1_000_000.0
-                let mpStr = mp >= 0.5 ? String(format: "%.1f MP • ", mp) : ""
+                let mpStr = mp >= 0.5 && !item.isVideo ? String(format: "%.1f MP • ", mp) : ""
                 LabeledContent("Dimensions", value: "\(mpStr)\(w) × \(h)")
             }
 
@@ -116,40 +175,44 @@ struct AssetInspectorSheet: View {
         }
     }
 
+    @ViewBuilder
     private var ratingSection: some View {
-        Section("Rating") {
-            HStack(spacing: 12) {
-                ForEach(1...5, id: \.self) { star in
-                    Button {
-                        Task { await updateRating(star == currentRating ? 0 : star) }
-                    } label: {
-                        Image(systemName: currentRating >= star ? "star.fill" : "star")
-                            .font(.title3)
-                            .foregroundStyle(currentRating >= star ? .orange : .secondary)
+        let rating = savingRating ?? asset?.exifInfo?.rating ?? 0
+        if canEdit || rating > 0 {
+            Section("Rating") {
+                HStack(spacing: 12) {
+                    ForEach(1...5, id: \.self) { star in
+                        Button {
+                            Task { await updateRating(star == rating ? 0 : star) }
+                        } label: {
+                            Image(systemName: rating >= star ? "star.fill" : "star")
+                                .font(.title3)
+                                .foregroundStyle(rating >= star ? .orange : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(counted(star, "Star"))
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("\(star) \(star == 1 ? "Star" : "Stars")")
-                }
-                Spacer()
-                if currentRating > 0 {
-                    Text("\(currentRating) / 5")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    .allowsHitTesting(canEdit)
+                    Spacer()
+                    if rating > 0 {
+                        Text("\(rating) / 5")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
     }
 
     private var ocrSection: some View {
-        let joinedText = ocrBoxes.map(\.text).joined(separator: " ")
-        return Section {
+        Section {
             VStack(alignment: .leading, spacing: 10) {
-                Text(joinedText)
+                Text(ocrText)
                     .font(.subheadline)
                     .textSelection(.enabled)
 
                 Button {
-                    UIPasteboard.general.string = joinedText
+                    UIPasteboard.general.string = ocrText
                     Haptics.success()
                     appState.showToast("Text copied", icon: "doc.on.doc")
                 } label: {
@@ -165,37 +228,69 @@ struct AssetInspectorSheet: View {
         }
     }
 
-    private func updateRating(_ newRating: Int) async {
-        guard let client = appState.activeClient else { return }
+    private func updateRating(_ rating: Int) async {
+        guard canEdit, savingRating == nil, let client = appState.activeClient else { return }
         Haptics.selection()
-        let previous = currentRating
-        currentRating = newRating
+        savingRating = rating
+        defer { savingRating = nil }
         do {
-            let updated = try await client.updateAsset(
-                id: item.id,
-                update: UpdateAssetRequest(rating: newRating)
-            )
+            let updated = try await client.updateAsset(id: item.id, update: UpdateAssetRequest(rating: rating))
             onAssetUpdated(updated)
         } catch {
-            currentRating = previous
             Haptics.error()
             appState.showError(error)
         }
     }
 
-    private var descriptionSection: some View {
-        Section("Caption") {
-            HStack(alignment: .center, spacing: 10) {
-                TextField("Add a caption…", text: $descriptionText, axis: .vertical)
+    @ViewBuilder
+    private var captionSection: some View {
+        if canEdit {
+            Section("Caption") {
+                HStack(alignment: .center, spacing: 10) {
+                    TextField(
+                        "Add a caption…",
+                        text: Binding(get: { captionDraft ?? savedCaption }, set: { captionDraft = $0 }),
+                        axis: .vertical
+                    )
                     .lineLimit(1...4)
-                if descriptionText != (asset?.exifInfo?.description ?? "") {
-                    Button(isSavingDescription ? "Saving…" : "Save") {
-                        Task { await saveDescription() }
+                    .disabled(isSavingCaption)
+                    if hasUnsavedCaption {
+                        Button(isSavingCaption ? "Saving…" : "Save") {
+                            Task { await saveCaption() }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .disabled(isSavingCaption)
                     }
-                    .font(.subheadline.weight(.semibold))
-                    .disabled(isSavingDescription)
                 }
             }
+        } else if !savedCaption.isEmpty {
+            Section("Caption") {
+                Text(savedCaption)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    /// True when nothing is left to save.
+    @discardableResult
+    private func saveCaption() async -> Bool {
+        guard hasUnsavedCaption, let captionDraft, let client = appState.activeClient else { return true }
+        isSavingCaption = true
+        defer { isSavingCaption = false }
+        do {
+            let updated = try await client.updateAsset(
+                id: item.id,
+                update: UpdateAssetRequest(description: captionDraft)
+            )
+            onAssetUpdated(updated)
+            self.captionDraft = nil
+            Haptics.success()
+            appState.showToast("Caption saved", icon: "checkmark.circle.fill")
+            return true
+        } catch {
+            Haptics.error()
+            captionError = error.localizedDescription
+            return false
         }
     }
 
@@ -250,6 +345,8 @@ struct AssetInspectorSheet: View {
                 }
                 .frame(height: 160)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                // The initial position is read only once.
+                .id("\(lat),\(lon)")
 
                 if let title {
                     Text(title)
@@ -273,7 +370,8 @@ struct AssetInspectorSheet: View {
                                 resourceID: person.id,
                                 variant: .personThumbnail,
                                 thumbhash: nil,
-                                maxPixelSize: 160
+                                maxPixelSize: 160,
+                                version: person.updatedAt
                             )
                             .frame(width: 52, height: 52)
                             .clipShape(Circle())
@@ -290,69 +388,20 @@ struct AssetInspectorSheet: View {
         }
     }
 
+    @ViewBuilder
     private var tagsSection: some View {
-        let assignedIDs = Set((asset?.tags ?? []).map(\.id))
-        return Section("Tags") {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(appState.tags) { tag in
-                        let isAssigned = assignedIDs.contains(tag.id)
-                        Button {
-                            Task { await toggleTag(tag, assigned: isAssigned) }
-                        } label: {
-                            Label(tag.name, systemImage: isAssigned ? "tag.fill" : "tag")
-                                .font(.caption.weight(.medium))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(
-                                    isAssigned ? Color.accentColor : Color(.tertiarySystemFill),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(isAssigned ? .white : .primary)
-                        }
-                        .buttonStyle(.plain)
+        if let asset {
+            let tags = asset.tags ?? []
+            if canEdit || !tags.isEmpty {
+                Section("Tags") {
+                    ForEach(tags) { tag in
+                        Label(tag.displayName, systemImage: "tag")
+                    }
+                    if canEdit {
+                        NavigationLink(tags.isEmpty ? "Add Tag" : "Edit Tags", value: Page.tags)
                     }
                 }
-                .padding(.vertical, 4)
             }
-            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-        }
-    }
-
-    private func toggleTag(_ tag: Tag, assigned: Bool) async {
-        guard let client = appState.activeClient else { return }
-        Haptics.selection()
-        do {
-            if assigned {
-                _ = try await client.untagAssets(tagID: tag.id, assetIDs: [item.id])
-            } else {
-                _ = try await client.tagAssets(tagID: tag.id, assetIDs: [item.id])
-            }
-            if let refreshed = try? await client.fetchAsset(id: item.id) {
-                onAssetUpdated(refreshed)
-            }
-            Haptics.success()
-        } catch {
-            Haptics.error()
-            appState.showError(error)
-        }
-    }
-
-    private func saveDescription() async {
-        guard let client = appState.activeClient else { return }
-        isSavingDescription = true
-        defer { isSavingDescription = false }
-        do {
-            let updated = try await client.updateAsset(
-                id: item.id,
-                update: UpdateAssetRequest(description: descriptionText)
-            )
-            onAssetUpdated(updated)
-            Haptics.success()
-            appState.showToast("Caption saved", icon: "checkmark.circle.fill")
-        } catch {
-            Haptics.error()
-            appState.showError(error)
         }
     }
 }

@@ -56,9 +56,11 @@ public final class UploadBodyWriter {
     public let url: URL
     public let boundary: String
     private let handle: FileHandle
+    private let visibility: AssetVisibility
 
     public init(metadata: UploadMetadata) throws {
         boundary = "Lightwell-\(UUID().uuidString)"
+        visibility = metadata.visibility
         try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
         url = Self.directory.appending(path: "\(boundary).body")
         guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
@@ -70,7 +72,6 @@ public final class UploadBodyWriter {
         try writeField("fileModifiedAt", ImmichDateParser.iso8601String(from: metadata.modifiedAt))
         try writeField("filename", metadata.filename)
         try writeField("isFavorite", metadata.isFavorite ? "true" : "false")
-        try writeField("visibility", metadata.visibility.rawValue)
         if let duration = metadata.duration, duration > 0 {
             try writeField("duration", "\(Int((duration * 1000).rounded()))")
         }
@@ -83,9 +84,15 @@ public final class UploadBodyWriter {
         try handle.write(contentsOf: chunk)
     }
 
-    /// Closes the file part and the body. `livePhotoVideoID` links a still to its already uploaded motion video.
-    public func finish(sha1Hex: String, livePhotoVideoID: String? = nil) throws -> PreparedUpload {
+    /// Closes the file part and the body. `livePhotoVideoID` links a still to its already uploaded motion video,
+    /// `visibility` replaces the one in the metadata.
+    public func finish(
+        sha1Hex: String,
+        livePhotoVideoID: String? = nil,
+        visibility: AssetVisibility? = nil
+    ) throws -> PreparedUpload {
         try write("\r\n")
+        try writeField("visibility", (visibility ?? self.visibility).rawValue)
         if let livePhotoVideoID {
             try writeField("livePhotoVideoId", livePhotoVideoID)
         }

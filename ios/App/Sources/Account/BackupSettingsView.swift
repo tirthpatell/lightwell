@@ -1,10 +1,10 @@
 import LightwellApple
 import LightwellCore
 import Photos
+import PhotosUI
 import SwiftUI
 
-/// PhotoKit automatic camera-roll backup center with album selection, Wi-Fi guard,
-/// SHA-1 deduplication scan, and animated progress ring.
+/// Camera-roll backup: what is on the server, what is missing, and the settings for it.
 struct BackupSettingsView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
@@ -12,13 +12,17 @@ struct BackupSettingsView: View {
 
     var isModal: Bool = true
 
+    @State private var albumToRemove: String?
+
     var body: some View {
         NavigationStack {
             List {
                 statusHeaderSection
 
                 if backup.hasLibraryAccess {
+                    if backup.hasLimitedAccess { limitedAccessSection }
                     actionsSection
+                    if let count = backup.summary?.withoutEdits, count > 0 { earlierEditsSection(count: count) }
                     settingsSection
                     albumsSection
                 } else {
@@ -36,7 +40,7 @@ struct BackupSettingsView: View {
             }
             .task {
                 backup.bind(accountID: appState.activeAccount?.id)
-                await backup.reloadLocalAlbums()
+                await backup.reloadLibrary()
             }
             // iOS suspends the app when the screen locks, which would stop a long backup.
             .onChange(of: backup.isBackingUp, initial: true) { _, isRunning in
@@ -44,6 +48,17 @@ struct BackupSettingsView: View {
             }
             .onDisappear {
                 UIApplication.shared.isIdleTimerDisabled = false
+            }
+            .confirmationDialog(
+                "Select Your Entire Library Instead?",
+                isPresented: Binding(get: { albumToRemove != nil }, set: { if !$0 { albumToRemove = nil } }),
+                titleVisibility: .visible,
+                presenting: albumToRemove
+            ) { albumID in
+                Button("Select Entire Library") { backup.toggleAlbumSelection(albumID) }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("This was the only selected album. Without one, Lightwell backs up your entire photo library. To avoid that, cancel and select another album first.")
             }
         }
     }
@@ -90,19 +105,75 @@ struct BackupSettingsView: View {
                     Spacer(minLength: 0)
                 }
 
-                if backup.summary.totalOnDevice > 0 {
+                if let summary = backup.summary {
                     HStack(spacing: 0) {
-                        metricColumn(title: "On Device", value: "\(backup.summary.totalOnDevice)", color: .primary)
+                        metricColumn(title: "On Server", value: summary.onServer, color: .green)
                         Divider().frame(height: 28)
-                        metricColumn(title: "Backed Up", value: "\(backup.summary.alreadyBackedUp)", color: .green)
+                        metricColumn(title: "Missing", value: summary.missing, color: summary.missing > 0 ? .orange : .secondary)
                         Divider().frame(height: 28)
-                        metricColumn(title: "Remaining", value: "\(backup.summary.pendingUpload)", color: backup.summary.pendingUpload > 0 ? .orange : .secondary)
+                        metricColumn(title: "Not Checked", value: summary.notChecked, color: .secondary)
                     }
                     .padding(.top, 4)
                 }
             }
             .padding(.vertical, 6)
+        } footer: {
+            if let summary = backup.summary {
+                Text(summaryNote(summary))
+            }
         }
+    }
+
+    private func summaryNote(_ summary: BackupScanSummary) -> String {
+        let total = "\(counted(summary.totalOnDevice, "item")) selected on this device. "
+        guard let checkedAt = summary.checkedAt else {
+            return total + "Counted from earlier uploads; Check Backup Status compares with the server."
+        }
+        let isToday = Calendar.current.isDateInToday(checkedAt)
+        return total + "Compared with the server "
+            + (isToday ? "at " : "on ")
+            + checkedAt.formatted(date: isToday ? .omitted : .abbreviated, time: .shortened) + "."
+    }
+
+    private func earlierEditsSection(count: Int) -> some View {
+        Section {
+            Button {
+                guard let client = appState.activeClient else { return }
+                Haptics.lightImpact()
+                Task {
+                    if await backup.backUpEarlierEdits(using: client) > 0 { appState.notifyLibraryChanged() }
+                }
+            } label: {
+                Label("Back Up Edited Versions", systemImage: "wand.and.stars")
+            }
+            .disabled(backup.isBackingUp || backup.isScanning)
+        } footer: {
+            Text("An earlier version of Lightwell backed up \(counted(count, "edited item")), such as retouched or Portrait photos, without the edits. This uploads the edited versions too and stacks them on top of the originals. Albums and captions on the server stay with the originals. New edits are backed up automatically.")
+        }
+    }
+
+    private var limitedAccessSection: some View {
+        Section {
+            Label("Lightwell can only see the photos you selected.", systemImage: "exclamationmark.triangle")
+            Button("Select More Photos") { selectMorePhotos() }
+            Button("Open Settings") { openSettings() }
+        } footer: {
+            Text("All other photos on this device are not backed up. Allow full access in Settings to back up everything.")
+        }
+    }
+
+    private func selectMorePhotos() {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard var presenter = scenes.compactMap({ $0.keyWindow?.rootViewController }).first else { return }
+        while let next = presenter.presentedViewController { presenter = next }
+        PHPhotoLibrary.shared().presentLimitedLibraryPicker(from: presenter) { @Sendable [backup] _ in
+            Task { @MainActor in await backup.reloadLibrary() }
+        }
+    }
+
+    private func openSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        openURL(url)
     }
 
     private var permissionSection: some View {
@@ -117,9 +188,9 @@ struct BackupSettingsView: View {
                     Haptics.lightImpact()
                     if backup.authorizationStatus == .notDetermined {
                         Task { await backup.requestLibraryAccess() }
-                    } else if let url = URL(string: UIApplication.openSettingsURLString) {
+                    } else {
                         // iOS asks only once; after that the switch is in Settings.
-                        openURL(url)
+                        openSettings()
                     }
                 } label: {
                     Text(backup.authorizationStatus == .notDetermined ? "Allow Photo Library Access" : "Open Settings")
@@ -137,7 +208,7 @@ struct BackupSettingsView: View {
             if backup.isBackingUp {
                 Button(role: .destructive) {
                     Haptics.warning()
-                    backup.cancelBackup()
+                    backup.pauseBackup()
                 } label: {
                     Label("Pause Backup", systemImage: "pause.circle.fill")
                 }
@@ -148,15 +219,14 @@ struct BackupSettingsView: View {
                     Task {
                         let uploaded = await backup.startBackup(using: client)
                         if uploaded > 0 {
-                            Haptics.success()
+                            if backup.failedCount == 0 { Haptics.success() }
                             appState.notifyLibraryChanged()
-                            appState.showToast("Backed up \(uploaded) item\(uploaded == 1 ? "" : "s")")
-                        } else if backup.failedCount > 0 {
-                            Haptics.error()
+                            appState.showToast("Backed up \(counted(uploaded, "item"))")
                         }
+                        if backup.failedCount > 0 { Haptics.error() }
                     }
                 } label: {
-                    Label("Back Up Now", systemImage: "icloud.and.arrow.up.fill")
+                    Label(backup.pausedUntil == nil ? "Back Up Now" : "Resume Backup", systemImage: "icloud.and.arrow.up.fill")
                         .fontWeight(.semibold)
                 }
                 .disabled(backup.isScanning)
@@ -165,8 +235,7 @@ struct BackupSettingsView: View {
                     guard let client = appState.activeClient else { return }
                     Haptics.selection()
                     Task {
-                        await backup.scanLibrary(using: client)
-                        Haptics.success()
+                        if await backup.scanLibrary(using: client) { Haptics.success() }
                     }
                 } label: {
                     HStack {
@@ -185,42 +254,12 @@ struct BackupSettingsView: View {
 
     private var settingsSection: some View {
         Section {
-            Toggle("Automatic Backup", isOn: Binding(
-                get: { backup.configuration.isEnabled },
-                set: { next in
-                    Haptics.selection()
-                    backup.configuration.isEnabled = next
-                    backup.saveConfiguration()
-                    if next { appState.becameActive() }
-                }
-            ))
-
-            Toggle("Wi-Fi Only", isOn: Binding(
-                get: { backup.configuration.wifiOnly },
-                set: { next in
-                    Haptics.selection()
-                    backup.configuration.wifiOnly = next
-                    backup.saveConfiguration()
-                }
-            ))
-
-            Toggle("Include Videos", isOn: Binding(
-                get: { backup.configuration.includeVideos },
-                set: { next in
-                    Haptics.selection()
-                    backup.configuration.includeVideos = next
-                    backup.saveConfiguration()
-                }
-            ))
-
-            Toggle("Background Sync", isOn: Binding(
-                get: { backup.configuration.backgroundSyncEnabled },
-                set: { next in
-                    Haptics.selection()
-                    backup.configuration.backgroundSyncEnabled = next
-                    backup.saveConfiguration()
-                }
-            ))
+            Toggle("Automatic Backup", isOn: setting(\.isEnabled) { if $0 { appState.continueUploads() } })
+            Toggle("Wi-Fi Only", isOn: setting(\.wifiOnly) { if !$0 { appState.continueUploads() } })
+            Toggle("Include Videos", isOn: setting(\.includeVideos))
+                .disabled(isBusy)
+            Toggle("Background Sync", isOn: setting(\.backgroundSyncEnabled))
+                .disabled(!backup.configuration.isEnabled)
         } header: {
             Text("Options")
         } footer: {
@@ -228,8 +267,44 @@ struct BackupSettingsView: View {
         }
     }
 
+    private func setting(
+        _ key: any WritableKeyPath<BackupConfiguration, Bool> & Sendable,
+        changed: @escaping @MainActor (Bool) -> Void = { _ in }
+    ) -> Binding<Bool> {
+        Binding(
+            get: { backup.configuration[keyPath: key] },
+            set: { next in
+                Haptics.selection()
+                backup.updateConfiguration { $0[keyPath: key] = next }
+                changed(next)
+            }
+        )
+    }
+
+    /// The selection belongs to the numbers and the run on screen.
+    private var isBusy: Bool { backup.isBackingUp || backup.isScanning }
+
     private var albumsSection: some View {
         Section {
+            ForEach(backup.missingAlbumIdentifiers, id: \.self) { albumID in
+                HStack {
+                    Label(
+                        backup.hasLimitedAccess ? "Album not visible to Lightwell" : "Album no longer available",
+                        systemImage: "exclamationmark.triangle"
+                    )
+                    .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Remove", role: .destructive) {
+                        if backup.configuration.selectedAlbumIdentifiers.count == 1 {
+                            albumToRemove = albumID
+                        } else {
+                            backup.toggleAlbumSelection(albumID)
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isBusy)
+                }
+            }
             if backup.availableAlbums.isEmpty {
                 Text("No local albums found.")
                     .foregroundStyle(.secondary)
@@ -244,7 +319,7 @@ struct BackupSettingsView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(album.title)
                                     .foregroundStyle(.primary)
-                                Text("\(album.assetCount) items")
+                                Text(counted(album.assetCount, "item"))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -254,18 +329,19 @@ struct BackupSettingsView: View {
                                 .font(.title3)
                         }
                     }
+                    .disabled(isBusy)
                 }
             }
         } header: {
             Text("Albums to Back Up")
         } footer: {
-            Text("Leave all albums unchecked to back up your entire Photo Library automatically. Duplicates are skipped via SHA-1 checksum.")
+            Text("Leave all albums unchecked to back up your entire photo library. Edited photos are backed up as you see them in Photos. Not included: hidden photos, the RAW half of RAW+JPEG pairs, and burst photos you did not pick.")
         }
     }
 
-    private func metricColumn(title: String, value: String, color: Color) -> some View {
+    private func metricColumn(title: String, value: Int, color: Color) -> some View {
         VStack(spacing: 2) {
-            Text(value)
+            Text(value.formatted())
                 .font(.title3.bold().monospacedDigit())
                 .foregroundStyle(color)
             Text(title)
@@ -279,38 +355,39 @@ struct BackupSettingsView: View {
         if backup.isBackingUp {
             return max(0.08, backup.progress)
         }
-        if backup.hasLibraryAccess && backup.summary.totalOnDevice > 0 {
-            return Double(backup.summary.alreadyBackedUp) / Double(backup.summary.totalOnDevice)
+        if backup.hasLibraryAccess, let summary = backup.summary, summary.totalOnDevice > 0 {
+            return Double(summary.onServer) / Double(summary.totalOnDevice)
         }
         return 0.0
     }
 
     private var ringColor: Color {
-        if backup.isBackingUp || backup.isScanning { return .accentColor }
-        if !backup.hasLibraryAccess { return .accentColor }
-        if backup.summary.pendingUpload > 0 { return .orange }
-        if backup.summary.totalOnDevice > 0 { return .green }
-        return .accentColor
+        if isBusy || !backup.hasLibraryAccess { return .accentColor }
+        if let summary = backup.summary, summary.missing > 0 { return .orange }
+        return backup.isEverythingBackedUp ? .green : .accentColor
     }
 
     private var ringSymbol: String {
         if backup.isBackingUp { return "arrow.up" }
         if backup.isScanning { return "magnifyingglass" }
-        if !backup.hasLibraryAccess { return "icloud.and.arrow.up" }
-        if backup.summary.totalOnDevice > 0 && backup.summary.pendingUpload == 0 { return "checkmark" }
-        return "icloud.and.arrow.up"
+        return backup.hasLibraryAccess && backup.isEverythingBackedUp ? "checkmark" : "icloud.and.arrow.up"
     }
 
     private var headerTitle: String {
         if backup.isBackingUp {
-            return "Backing Up (\(backup.processedCount)/\(backup.totalQueuedCount))"
+            guard backup.totalQueuedCount > 0 else { return "Preparing Backup…" }
+            return "Backing Up (\(backup.processedCount.formatted())/\(backup.totalQueuedCount.formatted()))"
         }
         if backup.isScanning { return "Checking Library…" }
+        if backup.pausedUntil != nil { return "Backup Paused" }
         return backup.configuration.isEnabled ? "Backup Enabled" : "Camera Roll Backup"
     }
 
     private var headerSubtitle: String {
-        if let host = appState.activeAccount?.hostDisplayName {
+        if let pausedUntil = backup.pausedUntil {
+            return "Automatic Backup continues after \(pausedUntil.formatted(date: .omitted, time: .shortened))."
+        }
+        if let host = appState.accountStore.resolvedActiveURL?.host() {
             return "Syncs directly to \(host)"
         }
         return "Back up your iPhone & iPad library"

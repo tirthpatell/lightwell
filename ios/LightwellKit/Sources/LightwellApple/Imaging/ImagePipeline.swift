@@ -19,6 +19,8 @@ public actor ImagePipeline {
         public let maxPixelSize: Int
         /// Kept in memory only. For the Locked Folder, whose photos must not end up on disk.
         public let isPrivate: Bool
+        /// The thumbhash (or a face's update time). A stored file of another version is loaded again.
+        public let version: String?
 
         public enum Variant: String, Hashable, Sendable {
             case thumbnail
@@ -34,9 +36,11 @@ public actor ImagePipeline {
             resourceID: String,
             variant: Variant,
             maxPixelSize: Int,
-            isPrivate: Bool = false
+            isPrivate: Bool = false,
+            version: String? = nil
         ) {
             self.isPrivate = isPrivate
+            self.version = version
             self.accountID = accountID
             self.resourceID = resourceID
             self.variant = variant
@@ -44,7 +48,7 @@ public actor ImagePipeline {
         }
 
         fileprivate var memoryKey: NSString {
-            "\(accountID.uuidString)|\(variant.rawValue)|\(resourceID)|\(maxPixelSize)" as NSString
+            "\(accountID.uuidString)|\(variant.rawValue)|\(resourceID)|\(maxPixelSize)|\(version ?? "")" as NSString
         }
 
         fileprivate var diskFileName: String {
@@ -142,33 +146,65 @@ public actor ImagePipeline {
 
     private func startLoading(_ key: RequestKey, client: ImmichClient) -> Task<UIImage, any Error> {
         Task.detached(priority: .userInitiated) { [diskRootURL, offlineRootURL] in
-            let fileURL = Self.diskURL(root: diskRootURL, key: key)
-            for url in [Self.diskURL(root: offlineRootURL, key: key), fileURL] {
-                if let data = try? Data(contentsOf: url),
-                   let decoded = Self.downsample(data: data, maxPixelSize: key.maxPixelSize)
-                {
-                    return decoded
-                }
+            func stored(_ url: URL) -> UIImage? {
+                (try? Data(contentsOf: url)).flatMap { Self.downsample(data: $0, maxPixelSize: key.maxPixelSize) }
+            }
+            let offlineURL = Self.diskURL(root: offlineRootURL, key: key)
+            let files = [offlineURL, Self.diskURL(root: diskRootURL, key: key)]
+            for url in files where Self.hasCurrentVersion(url, key: key) {
+                if let image = stored(url) { return image }
             }
 
-            let data = try await client.fetchData(url: Self.endpointURL(for: key, client: client))
-            guard let decoded = Self.downsample(data: data, maxPixelSize: key.maxPixelSize) else {
-                throw ImmichError.decodingFailed("Unable to decode image bytes")
+            do {
+                let data = try await client.fetchData(url: Self.endpointURL(for: key, client: client))
+                guard let decoded = Self.downsample(data: data, maxPixelSize: key.maxPixelSize) else {
+                    throw ImmichError.decodingFailed("Unable to decode image bytes")
+                }
+                if !key.isPrivate {
+                    let isPinned = FileManager.default.fileExists(atPath: offlineURL.path)
+                    await self.saveToDisk(data, at: isPinned ? offlineURL : files[1], version: key.version)
+                }
+                return decoded
+            } catch ImmichError.networkError(let detail) {
+                // Without a connection the previous version is better than nothing.
+                for url in files { if let image = stored(url) { return image } }
+                throw ImmichError.networkError(detail)
             }
-            if !key.isPrivate { await self.saveToDisk(data, at: fileURL) }
-            return decoded
         }
+    }
+
+    private static let versionAttribute = "app.lightwell.version"
+
+    /// Files written before versions were recorded are taken as current once, so that the next edit is noticed.
+    private static func hasCurrentVersion(_ url: URL, key: RequestKey) -> Bool {
+        guard let version = key.version else { return true }
+        if let stored = storedVersion(of: url) { return stored == version }
+        recordVersion(version, of: url)
+        return true
+    }
+
+    private static func storedVersion(of url: URL) -> String? {
+        var buffer = [UInt8](repeating: 0, count: 256)
+        let length = getxattr(url.path, versionAttribute, &buffer, buffer.count, 0, 0)
+        return length > 0 ? String(decoding: buffer.prefix(length), as: UTF8.self) : nil
+    }
+
+    /// An unknown version is recorded as well: it must not pass for whichever one is asked for next.
+    private static func recordVersion(_ version: String?, of url: URL) {
+        let bytes = Array((version ?? "unknown").utf8.prefix(256))
+        setxattr(url.path, versionAttribute, bytes, bytes.count, 0, 0)
     }
 
     /// On the actor, so it cannot run in the middle of `clearAccountCache` or `invalidateAsset`. Both cancel the
     /// download first: files they delete must not come back.
-    private func saveToDisk(_ data: Data, at fileURL: URL) {
+    private func saveToDisk(_ data: Data, at fileURL: URL, version: String?) {
         guard !Task.isCancelled else { return }
         try? FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        try? data.write(to: fileURL, options: .atomic)
+        guard (try? data.write(to: fileURL, options: .atomic)) != nil else { return }
+        Self.recordVersion(version, of: fileURL)
     }
 
     private func cancelLoads(where matches: (RequestKey) -> Bool) {
@@ -216,14 +252,16 @@ public actor ImagePipeline {
         _ assetID: String,
         variant: RequestKey.Variant,
         accountID: UUID,
-        client: ImmichClient
+        client: ImmichClient,
+        version: String? = nil
     ) async throws {
-        let key = RequestKey(accountID: accountID, resourceID: assetID, variant: variant, maxPixelSize: 0)
+        let key = RequestKey(accountID: accountID, resourceID: assetID, variant: variant, maxPixelSize: 0, version: version)
         let destination = Self.diskURL(root: offlineRootURL, key: key)
-        guard !FileManager.default.fileExists(atPath: destination.path) else { return }
+        guard !FileManager.default.fileExists(atPath: destination.path) || !Self.hasCurrentVersion(destination, key: key)
+        else { return }
         let cached = Self.diskURL(root: diskRootURL, key: key)
         let data: Data
-        if let existing = try? Data(contentsOf: cached) {
+        if version == nil || Self.storedVersion(of: cached) == version, let existing = try? Data(contentsOf: cached) {
             data = existing
         } else {
             data = try await client.fetchData(url: Self.endpointURL(for: key, client: client))
@@ -231,6 +269,7 @@ public actor ImagePipeline {
         guard !removedAccounts.contains(accountID) else { throw CancellationError() }
         try createOfflineDirectory(destination.deletingLastPathComponent())
         try data.write(to: destination, options: .atomic)
+        Self.recordVersion(version, of: destination)
     }
 
     public func removeOffline(_ assetIDs: some Sequence<String> & Sendable, accountID: UUID) {
@@ -335,14 +374,14 @@ public actor ImagePipeline {
     }
 
     /// After an edit: like `invalidateAsset`, but an offline album keeps a copy, now of the new version.
-    public func refreshAsset(_ assetID: String, accountID: UUID, client: ImmichClient) async {
+    public func refreshAsset(_ assetID: String, accountID: UUID, client: ImmichClient, version: String? = nil) async {
         let pinned = [RequestKey.Variant.thumbnail, .preview].filter { variant in
             let key = RequestKey(accountID: accountID, resourceID: assetID, variant: variant, maxPixelSize: 0)
             return FileManager.default.fileExists(atPath: Self.diskURL(root: offlineRootURL, key: key).path)
         }
         invalidateAsset(assetID, accountID: accountID)
         for variant in pinned {
-            try? await storeOffline(assetID, variant: variant, accountID: accountID, client: client)
+            try? await storeOffline(assetID, variant: variant, accountID: accountID, client: client, version: version)
         }
     }
 

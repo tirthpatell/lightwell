@@ -14,6 +14,8 @@ struct AsyncAssetImage: View {
     var contentMode: ContentMode = .fill
     /// For photos in the Locked Folder: never written to disk.
     var isPrivate = false
+    /// Tells image versions apart where there is no thumbhash (faces).
+    var version: String?
 
     @State private var loadedImage: UIImage?
     @State private var placeholderImage: UIImage?
@@ -50,7 +52,7 @@ struct AsyncAssetImage: View {
     }
 
     private var taskID: String {
-        "\(appState.activeAccount?.id.uuidString ?? "none")|\(resourceID)|\(variant.rawValue)|\(maxPixelSize)"
+        "\(appState.activeAccount?.id.uuidString ?? "none")|\(resourceID)|\(variant.rawValue)|\(maxPixelSize)|\(version ?? thumbhash ?? "")"
     }
 
     private func load() async {
@@ -69,7 +71,8 @@ struct AsyncAssetImage: View {
             resourceID: resourceID,
             variant: variant,
             maxPixelSize: maxPixelSize,
-            isPrivate: isPrivate
+            isPrivate: isPrivate,
+            version: version ?? thumbhash
         )
 
         if let cached = appState.imagePipeline.cachedImage(for: key) {

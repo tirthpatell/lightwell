@@ -1,7 +1,6 @@
 import LightwellApple
 import LightwellCore
 import SwiftUI
-import UIKit
 
 enum AlbumFilterTab: String, CaseIterable, Identifiable {
     case all = "All"
@@ -18,22 +17,18 @@ struct AlbumsView: View {
     @State private var showCreateAlbum = false
     @State private var albumToRename: Album?
     @State private var renameText = ""
-    @State private var albumToDelete: Album?
+    @State private var albumToRemove: Album?
 
     private let columns = [
         GridItem(.adaptive(minimum: 158, maximum: 220), spacing: 16)
     ]
 
     private var filteredAlbums: [Album] {
-        let userID = appState.activeAccount?.userID
         switch selectedTab {
         case .all:
             return appState.albums
         case .owned:
-            return appState.albums.filter { album in
-                guard let userID, let users = album.albumUsers, !users.isEmpty else { return true }
-                return users.contains(where: { $0.user.id == userID && $0.role == "owner" })
-            }
+            return appState.albums.filter { appState.role(in: $0) == .owner }
         case .shared:
             return appState.albums.filter { ($0.shared ?? false) || (($0.albumUsers?.count ?? 0) > 1) || ($0.hasSharedLink ?? false) }
         }
@@ -55,21 +50,10 @@ struct AlbumsView: View {
                 }
             }
 
-            if filteredAlbums.isEmpty {
-                ContentUnavailableView {
-                    Label(selectedTab == .shared ? "No Shared Albums" : "No Albums", systemImage: "rectangle.stack")
-                } description: {
-                    Text(
-                        selectedTab == .shared
-                            ? "Albums you share with others or that are shared with you will appear here."
-                            : "Create an album to group your photos and videos."
-                    )
-                } actions: {
-                    if selectedTab != .shared {
-                        Button("New Album") { showCreateAlbum = true }
-                            .buttonStyle(.borderedProminent)
-                    }
-                }
+            if appState.albums.isEmpty {
+                ListPlaceholder(list: .albums) { noAlbums }
+            } else if filteredAlbums.isEmpty {
+                noAlbums
             } else {
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: 18) {
@@ -84,19 +68,7 @@ struct AlbumsView: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .contextMenu {
-                                Button {
-                                    renameText = album.albumName
-                                    albumToRename = album
-                                } label: {
-                                    Label("Rename Album", systemImage: "pencil")
-                                }
-                                Button(role: .destructive) {
-                                    albumToDelete = album
-                                } label: {
-                                    Label("Delete Album", systemImage: "trash")
-                                }
-                            }
+                            .contextMenu { actions(for: album) }
                         }
                     }
                     .padding(16)
@@ -135,24 +107,69 @@ struct AlbumsView: View {
             Button("Cancel", role: .cancel) { albumToRename = nil }
         }
         .confirmationDialog(
-            "Delete \"\(albumToDelete?.albumName ?? "")\"?",
+            albumToRemove.map { "\(appState.role(in: $0) == .owner ? "Delete" : "Leave") “\($0.albumName)”?" } ?? "",
             isPresented: Binding(
-                get: { albumToDelete != nil },
-                set: { if !$0 { albumToDelete = nil } }
+                get: { albumToRemove != nil },
+                set: { if !$0 { albumToRemove = nil } }
             ),
-            titleVisibility: .visible
-        ) {
-            Button("Delete Album", role: .destructive) {
-                if let album = albumToDelete {
-                    Task { await delete(album: album) }
-                }
+            titleVisibility: .visible,
+            presenting: albumToRemove
+        ) { album in
+            Button(appState.role(in: album) == .owner ? "Delete Album" : "Leave Album", role: .destructive) {
+                Task { await remove(album) }
             }
-            Button("Cancel", role: .cancel) {
-                albumToDelete = nil
-            }
-        } message: {
-            Text("The photos inside will remain in your library.")
+            Button("Cancel", role: .cancel) {}
+        } message: { album in
+            Text(removalMessage(for: album))
         }
+    }
+
+    private var noAlbums: some View {
+        ContentUnavailableView {
+            Label(selectedTab == .shared ? "No Shared Albums" : "No Albums", systemImage: "rectangle.stack")
+        } description: {
+            Text(
+                selectedTab == .shared
+                    ? "Albums you share with others or that are shared with you will appear here."
+                    : "Create an album to group your photos and videos."
+            )
+        } actions: {
+            if selectedTab != .shared {
+                Button("New Album") { showCreateAlbum = true }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func actions(for album: Album) -> some View {
+        let role = appState.role(in: album)
+        if role != .viewer {
+            Button {
+                renameText = album.albumName
+                albumToRename = album
+            } label: {
+                Label("Rename Album", systemImage: "pencil")
+            }
+        }
+        Button(role: .destructive) {
+            albumToRemove = album
+        } label: {
+            if role == .owner {
+                Label("Delete Album", systemImage: "trash")
+            } else {
+                Label("Leave Album", systemImage: "rectangle.portrait.and.arrow.right")
+            }
+        }
+    }
+
+    private func removalMessage(for album: Album) -> String {
+        guard appState.role(in: album) == .owner else { return AppState.leaveAlbumMessage }
+        let others = (album.albumUsers?.count ?? 1) - 1
+        let photos = "The photos inside will remain in your library."
+        return others > 0
+            ? "\(photos) \(counted(others, "other person", "other people")) will no longer see this album."
+            : photos
     }
 
     private func rename(album: Album, to name: String) async {
@@ -161,8 +178,8 @@ struct AlbumsView: View {
         do {
             _ = try await client.updateAlbum(id: album.id, payload: UpdateAlbumRequest(albumName: trimmed))
             Haptics.success()
-            await appState.refreshCounts()
             appState.showToast("Album renamed")
+            await appState.refreshCounts()
         } catch {
             Haptics.error()
             appState.showError(error)
@@ -170,18 +187,39 @@ struct AlbumsView: View {
         albumToRename = nil
     }
 
-    private func delete(album: Album) async {
-        guard let client = appState.activeClient else { return }
+    private func remove(_ album: Album) async {
+        let isOwner = appState.role(in: album) == .owner
         Haptics.warning()
         do {
-            try await client.deleteAlbum(id: album.id)
-            await appState.refreshCounts()
-            appState.showToast("Album deleted", icon: "trash.fill")
+            try await appState.removeAlbum(album)
+            appState.showToast(
+                isOwner ? "Album deleted" : "You left “\(album.albumName)”",
+                icon: isOwner ? "trash.fill" : "checkmark.circle.fill"
+            )
         } catch {
             Haptics.error()
             appState.showError(error)
         }
-        albumToDelete = nil
+    }
+}
+
+extension AppState {
+    static let leaveAlbumMessage =
+        "The album disappears from your list. Only its owner or an editor can add you again."
+
+    /// Deletes an own album, leaves somebody else's.
+    func removeAlbum(_ album: Album) async throws {
+        guard let client = activeClient, let account = activeAccount else { throw ImmichError.unauthorized }
+        if role(in: album) == .owner {
+            try await client.deleteAlbum(id: album.id)
+        } else {
+            try await client.removeUserFromAlbum(albumID: album.id, userID: account.userID)
+        }
+        guard activeAccount?.id == account.id else { return }
+        albums.removeAll { $0.id == album.id }
+        sharedLinks.removeAll { $0.album?.id == album.id }
+        await offlineAlbums.unpinAlbum(album.id, imagePipeline: imagePipeline)
+        Task { await refreshCounts() }
     }
 }
 
@@ -248,12 +286,32 @@ struct AlbumCardView: View {
 
 struct AlbumDetailScreen: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
 
-    let album: Album
+    private let openedAlbum: Album
 
     @State private var showActivitySheet = false
     @State private var showCollaboratorsSheet = false
-    @State private var isCreatingLink = false
+    @State private var showLinkSheet = false
+    @State private var isDescriptionExpanded = false
+    @State private var hasLeftAlbum = false
+    @State private var photoToOpen: TimelineItem?
+
+    init(album: Album) {
+        openedAlbum = album
+    }
+
+    /// The current name, count and members, also after a change made while this screen is open.
+    private var album: Album {
+        appState.albums.first { $0.id == openedAlbum.id } ?? openedAlbum
+    }
+
+    /// An offline copy keeps the order it was stored in until it has been downloaded in the new one.
+    private var filter: TimelineFilter {
+        .album(id: album.id, order: appState.offlineAlbums.storedOrder(of: album.id) ?? album.order ?? .desc)
+    }
+
+    private var canEdit: Bool { appState.role(in: album) != .viewer }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -269,13 +327,35 @@ struct AlbumDetailScreen: View {
                 .background(Color(.secondarySystemGroupedBackground))
             }
 
+            if let description = album.description?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !description.isEmpty
+            {
+                Button {
+                    withAnimation(.snappy) { isDescriptionExpanded.toggle() }
+                } label: {
+                    Text(description)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(isDescriptionExpanded ? nil : 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            }
+
             TimelineScreen(
                 title: album.albumName,
-                filter: .album(id: album.id),
+                filter: filter,
                 emptyIcon: "photo.stack",
                 emptyTitle: "Empty Album",
-                emptyMessage: "Select photos in your timeline to add them to this album."
+                emptyMessage: canEdit
+                    ? "Select photos in your timeline to add them to this album."
+                    : "Photos that others add to this album will appear here."
             )
+            .id(filter)
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -288,84 +368,86 @@ struct AlbumDetailScreen: View {
                 .accessibilityLabel("Album Activity")
 
                 Menu {
-                    Button {
-                        Haptics.selection()
-                        showCollaboratorsSheet = true
-                    } label: {
-                        Label("Collaborators", systemImage: "person.2")
-                    }
-
-                    Button {
-                        Task { await shareAlbumLink() }
-                    } label: {
-                        Label("Copy Public Share Link", systemImage: "link")
-                    }
-                    .disabled(isCreatingLink)
-
-                    Divider()
-
-                    if appState.offlineAlbums.isPinned(album.id) {
-                        Button {
-                            Haptics.selection()
-                            Task { await appState.offlineAlbums.unpinAlbum(album.id, imagePipeline: appState.imagePipeline) }
-                            appState.showToast("Removed offline pin", icon: "arrow.down.circle")
-                        } label: {
-                            Label("Remove Offline Pin", systemImage: "xmark.circle")
-                        }
-                    } else {
-                        Button {
-                            Task { await pinAlbumOffline() }
-                        } label: {
-                            Label("Keep Available Offline", systemImage: "arrow.down.circle")
-                        }
-                        .disabled(appState.offlineAlbums.isDownloading(album.id))
-                    }
+                    shareAndOfflineActions
                 } label: {
                     Image(systemName: "person.crop.circle.badge.plus")
                 }
                 .accessibilityLabel("Share and Offline Options")
             }
         }
-        .task(id: album.assetCount) {
+        .task(id: album) {
+            guard appState.offlineAlbums.needsUpdate(album) else { return }
+            // A change during an update restarts this task; the cancelled download has to end first.
+            while appState.offlineAlbums.isDownloading(album.id), !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(300))
+            }
             if appState.offlineAlbums.needsUpdate(album) { await pinAlbumOffline(isUpdate: true) }
         }
-        .sheet(isPresented: $showActivitySheet) {
-            AlbumActivitySheet(album: album)
+        // The viewer is presented by the root view, which cannot do that while a sheet is open.
+        .sheet(isPresented: $showActivitySheet, onDismiss: { openPhoto() }) {
+            AlbumActivitySheet(album: album) { photoToOpen = $0 }
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
-        .sheet(isPresented: $showCollaboratorsSheet) {
-            AlbumCollaboratorsSheet(album: album)
+        .sheet(isPresented: $showCollaboratorsSheet, onDismiss: { if hasLeftAlbum { dismiss() } }) {
+            AlbumCollaboratorsSheet(album: album) { hasLeftAlbum = true }
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showLinkSheet) {
+            AlbumLinkSheet(album: album)
         }
     }
 
-    private func shareAlbumLink() async {
-        guard let client = appState.activeClient else { return }
-        isCreatingLink = true
-        defer { isCreatingLink = false }
-        do {
-            // One link per album is enough; every new one would have to be revoked separately.
-            let existing = try await client.fetchSharedLinks().first {
-                $0.album?.id == album.id && $0.expiresAt == nil && !$0.allowUpload
-            }
-            let link: SharedLink
-            if let existing {
-                link = existing
-            } else {
-                link = try await client.createSharedLink(
-                    CreateSharedLinkRequest(type: "ALBUM", albumId: album.id, description: album.albumName)
-                )
-                Task { await appState.refreshActiveAccountMetadata() }
-            }
-            UIPasteboard.general.string = appState.publicShareURL(for: link)?.absoluteString
-            Haptics.success()
-            appState.showToast("Album share link copied", icon: "link")
-        } catch {
-            Haptics.error()
-            appState.showError(error)
+    @ViewBuilder
+    private var shareAndOfflineActions: some View {
+        Button {
+            Haptics.selection()
+            showCollaboratorsSheet = true
+        } label: {
+            Label("Collaborators", systemImage: "person.2")
         }
+
+        if canEdit {
+            Button {
+                showLinkSheet = true
+            } label: {
+                Label("Share Link…", systemImage: "link")
+            }
+        }
+
+        Divider()
+
+        if appState.offlineAlbums.isPinned(album.id) {
+            if appState.offlineAlbums.isIncomplete(album) {
+                Button {
+                    Task { await pinAlbumOffline() }
+                } label: {
+                    Label("Finish Download", systemImage: "arrow.down.circle")
+                }
+                .disabled(appState.offlineAlbums.isDownloading(album.id))
+            }
+            Button {
+                Haptics.selection()
+                Task { await appState.offlineAlbums.unpinAlbum(album.id, imagePipeline: appState.imagePipeline) }
+                appState.showToast("Offline copy removed", icon: "arrow.down.circle")
+            } label: {
+                Label("Remove Offline Copy", systemImage: "xmark.circle")
+            }
+        } else {
+            Button {
+                Task { await pinAlbumOffline() }
+            } label: {
+                Label("Keep Available Offline", systemImage: "arrow.down.circle")
+            }
+            .disabled(appState.offlineAlbums.isDownloading(album.id))
+        }
+    }
+
+    private func openPhoto() {
+        guard let item = photoToOpen else { return }
+        photoToOpen = nil
+        appState.activeViewer = ViewerPresentation(items: [item], initialIndex: 0)
     }
 
     private func pinAlbumOffline(isUpdate: Bool = false) async {
@@ -374,8 +456,8 @@ struct AlbumDetailScreen: View {
         else { return }
         if !isUpdate { Haptics.lightImpact() }
         do {
-            let count = try await appState.offlineAlbums.pinAlbum(
-                albumID: album.id,
+            let stored = try await appState.offlineAlbums.pinAlbum(
+                album,
                 accountID: account.id,
                 client: client,
                 imagePipeline: appState.imagePipeline,
@@ -383,9 +465,13 @@ struct AlbumDetailScreen: View {
             )
             guard !isUpdate else { return }
             Haptics.success()
-            appState.showToast("\(count) items available offline", icon: "arrow.down.circle.fill")
+            var message = "\(counted(stored.photos, "photo")) available offline"
+            if stored.videos > 0 {
+                message += ". \(counted(stored.videos, "video")) still \(stored.videos == 1 ? "needs" : "need") a connection."
+            }
+            appState.showToast(message, icon: "arrow.down.circle.fill")
         } catch {
-            guard !isUpdate else { return }
+            guard !isUpdate, !(error is CancellationError) else { return }
             Haptics.error()
             appState.showError(error)
         }
@@ -397,23 +483,27 @@ struct AlbumCollaboratorsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let album: Album
+    let onLeave: () -> Void
 
     @State private var currentAlbum: Album
     @State private var serverUsers: [UserProfile] = []
     @State private var selectedRole: AlbumUserRole = .editor
     @State private var isLoading = true
+    @State private var usersFailed = false
+    @State private var memberToRemove: UserProfile?
+    @State private var showLeaveConfirm = false
 
-    init(album: Album) {
+    init(album: Album, onLeave: @escaping () -> Void) {
         self.album = album
+        self.onLeave = onLeave
         _currentAlbum = State(initialValue: album)
     }
 
-    private var memberIDs: Set<String> {
-        Set((currentAlbum.albumUsers ?? []).map(\.user.id))
-    }
+    private var role: AlbumUserRole { appState.role(in: currentAlbum) }
 
     private var invitableUsers: [UserProfile] {
-        serverUsers.filter { !memberIDs.contains($0.id) }
+        let memberIDs = Set((currentAlbum.albumUsers ?? []).map(\.user.id))
+        return serverUsers.filter { !memberIDs.contains($0.id) }
     }
 
     var body: some View {
@@ -421,75 +511,16 @@ struct AlbumCollaboratorsSheet: View {
             List {
                 Section("Members") {
                     ForEach(currentAlbum.albumUsers ?? [], id: \.user.id) { member in
-                        HStack(spacing: 12) {
-                            ZStack {
-                                Circle()
-                                    .fill(Color.accentColor.opacity(0.18))
-                                    .frame(width: 34, height: 34)
-                                Text(String(member.user.displayName.prefix(1)).uppercased())
-                                    .font(.subheadline.bold())
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(member.user.displayName)
-                                    .font(.subheadline.weight(.semibold))
-                                Text(member.user.email)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if member.role == "owner" {
-                                Text("Owner")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Menu(member.role.capitalized) {
-                                    Button("Editor") { Task { await changeRole(userID: member.user.id, role: .editor) } }
-                                    Button("Viewer") { Task { await changeRole(userID: member.user.id, role: .viewer) } }
-                                    Divider()
-                                    Button("Remove", role: .destructive) { Task { await removeMember(userID: member.user.id) } }
-                                }
-                                .font(.caption.weight(.semibold))
-                            }
-                        }
+                        memberRow(member)
                     }
                 }
 
-                Section {
-                    if isLoading {
-                        ProgressView()
-                    } else if invitableUsers.isEmpty {
-                        Text("All server users are already in this album.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Picker("Invite as", selection: $selectedRole) {
-                            Text("Editor").tag(AlbumUserRole.editor)
-                            Text("Viewer").tag(AlbumUserRole.viewer)
-                        }
-                        .pickerStyle(.segmented)
+                if role != .viewer { inviteSection }
 
-                        ForEach(invitableUsers) { user in
-                            Button {
-                                Task { await invite(user: user) }
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(user.displayName)
-                                            .foregroundStyle(.primary)
-                                        Text(user.email)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Image(systemName: "plus.circle.fill")
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                        }
+                if role != .owner {
+                    Section {
+                        Button("Leave Album", role: .destructive) { showLeaveConfirm = true }
                     }
-                } header: {
-                    Text("Add People from Server")
                 }
             }
             .navigationTitle("Collaborators")
@@ -502,6 +533,110 @@ struct AlbumCollaboratorsSheet: View {
             .task {
                 await load()
             }
+            .confirmationDialog(
+                "Remove \(memberToRemove?.displayName ?? "")?",
+                isPresented: Binding(
+                    get: { memberToRemove != nil },
+                    set: { if !$0 { memberToRemove = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: memberToRemove
+            ) { user in
+                Button("Remove from Album", role: .destructive) { Task { await removeMember(user) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("They will no longer be able to open this album.")
+            }
+            .confirmationDialog(
+                "Leave “\(currentAlbum.albumName)”?",
+                isPresented: $showLeaveConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Leave Album", role: .destructive) { Task { await leave() } }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(AppState.leaveAlbumMessage)
+            }
+        }
+    }
+
+    private func memberRow(_ member: AlbumUser) -> some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(Color.accentColor.opacity(0.18))
+                    .frame(width: 34, height: 34)
+                Text(String(member.user.displayName.prefix(1)).uppercased())
+                    .font(.subheadline.bold())
+                    .foregroundStyle(Color.accentColor)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(member.user.displayName)
+                    .font(.subheadline.weight(.semibold))
+                Text(member.user.email)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            let isMe = member.user.id == appState.activeAccount?.userID
+            if role == .viewer || isMe || member.role == AlbumUserRole.owner.rawValue {
+                Text(member.role.capitalized)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            } else {
+                Menu(member.role.capitalized) {
+                    Button("Editor") { Task { await changeRole(of: member.user, to: .editor) } }
+                    Button("Viewer") { Task { await changeRole(of: member.user, to: .viewer) } }
+                    Divider()
+                    Button("Remove…", role: .destructive) { memberToRemove = member.user }
+                }
+                .font(.caption.weight(.semibold))
+            }
+        }
+    }
+
+    private var inviteSection: some View {
+        Section("Add People from Server") {
+            if isLoading {
+                ProgressView()
+            } else if usersFailed {
+                HStack {
+                    Text("The list of people couldn’t be loaded.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Try Again") { Task { await load() } }
+                }
+            } else if invitableUsers.isEmpty {
+                Text("Your server lists nobody else to add. Some servers show the list of accounts only to administrators.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                Picker("Invite as", selection: $selectedRole) {
+                    Text("Editor").tag(AlbumUserRole.editor)
+                    Text("Viewer").tag(AlbumUserRole.viewer)
+                }
+                .pickerStyle(.segmented)
+
+                ForEach(invitableUsers) { user in
+                    Button {
+                        Task { await invite(user: user) }
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(user.displayName)
+                                    .foregroundStyle(.primary)
+                                Text(user.email)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "plus.circle.fill")
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -509,10 +644,17 @@ struct AlbumCollaboratorsSheet: View {
         guard let client = appState.activeClient else { return }
         isLoading = true
         defer { isLoading = false }
-        async let albTask = try? client.fetchAlbum(id: album.id)
+        async let albumTask = try? client.fetchAlbum(id: album.id)
         async let usersTask = try? client.fetchUsers()
-        if let fresh = await albTask { currentAlbum = fresh }
-        if let users = await usersTask { serverUsers = users }
+        if let fresh = await albumTask { currentAlbum = fresh }
+        let users = await usersTask
+        usersFailed = users == nil
+        if let users { serverUsers = users }
+    }
+
+    private func reloadMembers(_ client: ImmichClient) async {
+        if let fresh = try? await client.fetchAlbum(id: album.id) { currentAlbum = fresh }
+        await appState.refreshCounts()
     }
 
     private func invite(user: UserProfile) async {
@@ -524,33 +666,47 @@ struct AlbumCollaboratorsSheet: View {
             )
             currentAlbum = updated
             Haptics.success()
-            await appState.refreshCounts()
             appState.showToast("Added \(user.displayName)", icon: "person.badge.plus")
+            await appState.refreshCounts()
         } catch {
             Haptics.error()
             appState.showError(error)
         }
     }
 
-    private func changeRole(userID: String, role: AlbumUserRole) async {
+    private func changeRole(of user: UserProfile, to role: AlbumUserRole) async {
         guard let client = appState.activeClient else { return }
         do {
-            try await client.updateAlbumUserRole(albumID: album.id, userID: userID, role: role)
-            if let fresh = try? await client.fetchAlbum(id: album.id) { currentAlbum = fresh }
+            try await client.updateAlbumUserRole(albumID: album.id, userID: user.id, role: role)
             Haptics.selection()
+            appState.showToast("\(user.displayName) is now \(role == .editor ? "an editor" : "a viewer")")
+            await reloadMembers(client)
         } catch {
             Haptics.error()
             appState.showError(error)
         }
     }
 
-    private func removeMember(userID: String) async {
+    private func removeMember(_ user: UserProfile) async {
         guard let client = appState.activeClient else { return }
         Haptics.warning()
         do {
-            try await client.removeUserFromAlbum(albumID: album.id, userID: userID)
-            if let fresh = try? await client.fetchAlbum(id: album.id) { currentAlbum = fresh }
-            await appState.refreshActiveAccountMetadata()
+            try await client.removeUserFromAlbum(albumID: album.id, userID: user.id)
+            appState.showToast("Removed \(user.displayName)")
+            await reloadMembers(client)
+        } catch {
+            Haptics.error()
+            appState.showError(error)
+        }
+    }
+
+    private func leave() async {
+        Haptics.warning()
+        do {
+            try await appState.removeAlbum(currentAlbum)
+            appState.showToast("You left “\(currentAlbum.albumName)”")
+            onLeave()
+            dismiss()
         } catch {
             Haptics.error()
             appState.showError(error)

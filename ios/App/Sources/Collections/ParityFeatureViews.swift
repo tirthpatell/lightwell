@@ -25,11 +25,20 @@ struct SimilarPhotosSheet: View {
                 if isLoading {
                     ProgressView("Finding Similar Photos…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let errorMessage {
+                    ContentUnavailableView {
+                        Label("Unable to Load", systemImage: "wifi.exclamationmark")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        Button("Try Again") { Task { await loadSimilar() } }
+                            .buttonStyle(.borderedProminent)
+                    }
                 } else if similarAssets.isEmpty {
                     ContentUnavailableView(
                         "No Similar Photos",
                         systemImage: "sparkles.rectangle.stack",
-                        description: Text(errorMessage ?? "No visually similar photos were found in your library.")
+                        description: Text("No visually similar photos were found in your library.")
                     )
                 } else {
                     ScrollView {
@@ -74,10 +83,15 @@ struct SimilarPhotosSheet: View {
     private func loadSimilar() async {
         guard let client = appState.activeClient else { return }
         isLoading = true
+        errorMessage = nil
         defer { isLoading = false }
         do {
-            let response = try await client.smartSearch(SmartSearchRequest(queryAssetId: sourceAssetID, size: 30))
-            similarAssets = response.assets.items.filter { $0.id != sourceAssetID }
+            // Without a visibility the server adds archived photos and, while it is unlocked, the Locked Folder.
+            let response = try await client.smartSearch(
+                SmartSearchRequest(queryAssetId: sourceAssetID, visibility: .timeline, size: 30)
+            )
+            similarAssets = response.assets.items.filter { $0.id != sourceAssetID && appState.isShown($0) }
+        } catch is CancellationError {
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -96,7 +110,12 @@ struct StackDetailSheet: View {
 
     @State private var stack: PhotoStack?
     @State private var isLoading = true
+    @State private var loadError: String?
     @State private var showUnstackConfirm = false
+
+    private var isOwn: Bool {
+        stack?.assets.allSatisfy { appState.isOwn($0.ownerId) } ?? false
+    }
 
     var body: some View {
         NavigationStack {
@@ -116,7 +135,8 @@ struct StackDetailSheet: View {
                                         resourceID: asset.id,
                                         variant: .thumbnail,
                                         thumbhash: asset.thumbhash,
-                                        maxPixelSize: 180
+                                        maxPixelSize: 180,
+                                        isPrivate: asset.effectiveVisibility == .locked
                                     )
                                     .frame(width: 56, height: 56)
                                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -137,6 +157,15 @@ struct StackDetailSheet: View {
                             }
                         }
                     }
+                } else if let loadError {
+                    ContentUnavailableView {
+                        Label("Unable to Load", systemImage: "wifi.exclamationmark")
+                    } description: {
+                        Text(loadError)
+                    } actions: {
+                        Button("Try Again") { Task { await load() } }
+                            .buttonStyle(.borderedProminent)
+                    }
                 } else {
                     ContentUnavailableView("Empty Stack", systemImage: "square.stack")
                 }
@@ -144,21 +173,19 @@ struct StackDetailSheet: View {
             .navigationTitle("Photo Stack")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Unstack", role: .destructive) {
-                        showUnstackConfirm = true
+                if isOwn {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Unstack", role: .destructive) {
+                            showUnstackConfirm = true
+                        }
                     }
-                    .disabled(stack == nil)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
             }
             .task {
-                guard let client = appState.activeClient else { return }
-                isLoading = true
-                stack = try? await client.fetchStack(id: stackID)
-                isLoading = false
+                await load()
             }
             .confirmationDialog("Unstack All Photos?", isPresented: $showUnstackConfirm, titleVisibility: .visible) {
                 Button("Unstack", role: .destructive) {
@@ -179,6 +206,19 @@ struct StackDetailSheet: View {
             }
         }
     }
+
+    private func load() async {
+        guard let client = appState.activeClient else { return }
+        isLoading = true
+        loadError = nil
+        defer { isLoading = false }
+        do {
+            stack = try await client.fetchStack(id: stackID)
+        } catch is CancellationError {
+        } catch {
+            loadError = error.localizedDescription
+        }
+    }
 }
 
 // MARK: - Locked Folder Screen
@@ -186,20 +226,29 @@ struct StackDetailSheet: View {
 struct LockedFolderScreen: View {
     @Environment(AppState.self) private var appState
 
-    @State private var authStatus: AuthStatus?
-    @State private var isChecking = true
-    @State private var isUnlocked = false
-    @State private var pinInput = ""
-    @State private var passwordInput = ""
-    @State private var isUnlocking = false
+    private enum Access {
+        case checking
+        case needsNewPIN
+        case needsPIN
+        case failed(String)
+    }
+
+    @State private var access = Access.checking
+    @State private var pin = ""
+    @State private var repeatedPIN = ""
+    @State private var isWorking = false
     @State private var errorMessage: String?
 
     var body: some View {
-        Group {
-            if isChecking {
-                ProgressView("Checking Session…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if isUnlocked {
+        // Not a Group: that would hand onDisappear to each branch, and unlocking would lock again.
+        ZStack {
+            if appState.activeAccount?.authMethod == .apiKey {
+                ContentUnavailableView(
+                    "Not Available with an API Key",
+                    systemImage: "lock.slash",
+                    description: Text("Immich opens the Locked Folder only for people who signed in with their password or OAuth. Add this server again that way to use it.")
+                )
+            } else if appState.isLockedFolderUnlocked {
                 TimelineScreen(
                     title: "Locked Folder",
                     filter: .locked,
@@ -210,129 +259,166 @@ struct LockedFolderScreen: View {
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
-                            Task { await lockNow() }
+                            Haptics.lightImpact()
+                            appState.lockLockedFolder()
                         } label: {
                             Label("Lock", systemImage: "lock.fill")
                         }
                     }
                 }
             } else {
-                unlockPromptView
+                switch access {
+                case .checking:
+                    ProgressView("Checking Session…")
+                case .needsNewPIN:
+                    pinForm(isNew: true)
+                case .needsPIN:
+                    pinForm(isNew: false)
+                case .failed(let message):
+                    ContentUnavailableView {
+                        Label("Unable to Load", systemImage: "wifi.exclamationmark")
+                    } description: {
+                        Text(message)
+                    } actions: {
+                        Button("Try Again") { Task { await checkStatus() } }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle("Locked Folder")
-        .task {
-            await checkStatus()
+        .task(id: appState.isLockedFolderUnlocked) {
+            if appState.isLockedFolderUnlocked {
+                await lockWhenExpired()
+            } else if case .needsPIN = access {
+                // Just locked again: the PIN form is already there.
+            } else {
+                await checkStatus()
+            }
+        }
+        .onChange(of: pin) { _, new in pin = Self.sixDigits(new) }
+        .onChange(of: repeatedPIN) { _, new in repeatedPIN = Self.sixDigits(new) }
+        .onDisappear {
+            // The viewer covers this screen without leaving it.
+            if appState.activeViewer == nil { appState.lockLockedFolder() }
         }
     }
 
-    private var unlockPromptView: some View {
-        VStack(spacing: 22) {
-            Spacer()
-
-            Image(systemName: "lock.shield.fill")
-                .font(.system(size: 54))
-                .foregroundStyle(Color.accentColor)
-
-            VStack(spacing: 6) {
-                Text("Locked Folder")
-                    .font(.title2.bold())
-                Text(
-                    authStatus?.pinCode == true
-                        ? "Enter your Immich PIN code to unlock."
-                        : "Enter your Immich account password to unlock."
-                )
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            }
-
-            VStack(spacing: 12) {
-                if authStatus?.pinCode == true {
-                    SecureField("PIN Code", text: $pinInput)
+    private func pinForm(isNew: Bool) -> some View {
+        Form {
+            Section {
+                SecureField("PIN", text: $pin)
+                    .keyboardType(.numberPad)
+                if isNew {
+                    SecureField("Repeat PIN", text: $repeatedPIN)
                         .keyboardType(.numberPad)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                } else {
-                    SecureField("Account Password", text: $passwordInput)
-                        .textContentType(.password)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .onSubmit {
-                            Task { await unlock() }
-                        }
                 }
-
+            } header: {
+                Text(isNew ? "Create a Six-Digit PIN" : "Enter Your Immich PIN")
+            } footer: {
                 if let errorMessage {
                     Text(errorMessage)
-                        .font(.caption)
                         .foregroundStyle(.red)
+                } else if isNew {
+                    Text("Your account has no PIN yet. It protects the Locked Folder in every Immich app, also on the web.")
                 }
+            }
 
+            Section {
                 Button {
-                    Task { await unlock() }
+                    Task { await (isNew ? createPIN() : unlock()) }
                 } label: {
                     HStack {
-                        if isUnlocking { ProgressView().tint(.white) }
-                        Text(isUnlocking ? "Unlocking…" : "Unlock")
-                            .fontWeight(.semibold)
+                        Text(isNew ? "Create PIN and Unlock" : "Unlock")
+                        Spacer()
+                        if isWorking { ProgressView() }
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(isUnlocking || (authStatus?.pinCode == true ? pinInput.isEmpty : passwordInput.isEmpty))
+                .disabled(isWorking || pin.count != 6 || (isNew && repeatedPIN.count != 6))
             }
-            .frame(maxWidth: 360)
-
-            Spacer()
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.systemGroupedBackground))
+    }
+
+    private static func sixDigits(_ text: String) -> String {
+        String(text.filter { ("0"..."9").contains($0) }.prefix(6))
     }
 
     private func checkStatus() async {
-        guard let client = appState.activeClient else { return }
-        isChecking = true
-        defer { isChecking = false }
-        if let status = try? await client.fetchAuthStatus() {
-            authStatus = status
-            isUnlocked = status.isElevated
+        guard appState.activeAccount?.authMethod != .apiKey, let client = appState.activeClient else { return }
+        access = .checking
+        do {
+            let status = try await client.fetchAuthStatus()
+            access = status.pinCode ? .needsPIN : .needsNewPIN
+            // Still open from before, because locking failed or the app was closed: lock it and ask for the PIN.
+            if status.isElevated {
+                appState.lockedFolderUnlocked()
+                appState.lockLockedFolder()
+            }
+        } catch is CancellationError {
+        } catch {
+            access = .failed(error.localizedDescription)
         }
     }
 
     private func unlock() async {
-        guard let client = appState.activeClient else { return }
-        errorMessage = nil
-        isUnlocking = true
-        defer { isUnlocking = false }
-        do {
-            if authStatus?.pinCode == true {
-                try await client.unlockSession(pinCode: pinInput)
-            } else {
-                try await client.unlockSession(password: passwordInput)
-            }
-            pinInput = ""
-            passwordInput = ""
-            Haptics.success()
-            withAnimation(.snappy) { isUnlocked = true }
-        } catch {
-            Haptics.error()
-            errorMessage = error.localizedDescription
+        await perform { client in
+            try await client.unlockSession(pinCode: pin)
         }
     }
 
-    private func lockNow() async {
-        guard let client = appState.activeClient else { return }
-        try? await client.lockSession()
-        await appState.imagePipeline.clearMemory()
-        MediaPlaybackFactory.removeExports()
-        Haptics.lightImpact()
-        withAnimation(.snappy) { isUnlocked = false }
+    private func createPIN() async {
+        guard pin == repeatedPIN else {
+            Haptics.error()
+            errorMessage = "The two PINs are not the same."
+            repeatedPIN = ""
+            return
+        }
+        await perform { client in
+            try await client.createPinCode(pin)
+            access = .needsPIN
+            try await client.unlockSession(pinCode: pin)
+        }
+    }
+
+    private func perform(_ unlocking: (ImmichClient) async throws -> Void) async {
+        guard let client = appState.activeClient, let accountID = appState.activeAccount?.id else { return }
+        errorMessage = nil
+        isWorking = true
+        defer { isWorking = false }
+        await appState.finishLocking()
+        do {
+            try await unlocking(client)
+            pin = ""
+            repeatedPIN = ""
+            guard appState.activeAccount?.id == accountID else { return }
+            Haptics.success()
+            appState.lockedFolderUnlocked()
+        } catch {
+            Haptics.error()
+            pin = ""
+            repeatedPIN = ""
+            if case ImmichError.serverError(_, let message?) = error {
+                errorMessage = message
+            } else {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// The server ends the unlock after 15 minutes, or 5 minutes after the last request made close to that end.
+    /// Asking counts as a request too, hence only at the moments when it can have ended.
+    private func lockWhenExpired() async {
+        var minutes = 15
+        while true {
+            try? await Task.sleep(for: .seconds(minutes * 60 + 5))
+            guard !Task.isCancelled, appState.isLockedFolderUnlocked, let client = appState.activeClient else { return }
+            if let status = try? await client.fetchAuthStatus(), !status.isElevated {
+                appState.lockLockedFolder()
+                return
+            }
+            minutes = 5
+        }
     }
 }
 
@@ -343,12 +429,24 @@ struct LargeFilesScreen: View {
 
     @State private var assets: [Asset] = []
     @State private var isLoading = true
+    @State private var loadError: String?
+
+    private static let limit = 250
 
     var body: some View {
         Group {
             if isLoading && assets.isEmpty {
                 ProgressView("Scanning Largest Files…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let loadError, assets.isEmpty {
+                ContentUnavailableView {
+                    Label("Unable to Load", systemImage: "wifi.exclamationmark")
+                } description: {
+                    Text(loadError)
+                } actions: {
+                    Button("Try Again") { Task { await loadLargeFiles() } }
+                        .buttonStyle(.borderedProminent)
+                }
             } else if assets.isEmpty {
                 ContentUnavailableView(
                     "No Large Files",
@@ -357,67 +455,87 @@ struct LargeFilesScreen: View {
                 )
             } else {
                 List {
-                    ForEach(Array(assets.enumerated()), id: \.element.id) { idx, asset in
-                        Button {
-                            let items = assets.map { TimelineItem(asset: $0) }
-                            appState.activeViewer = ViewerPresentation(items: items, initialIndex: idx)
-                        } label: {
-                            HStack(spacing: 14) {
-                                AsyncAssetImage(
-                                    resourceID: asset.id,
-                                    variant: .thumbnail,
-                                    thumbhash: asset.thumbhash,
-                                    maxPixelSize: 180
-                                )
-                                .frame(width: 54, height: 54)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(asset.originalFileName)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-
-                                    HStack(spacing: 6) {
-                                        Text(asset.isVideo ? "Video" : "Photo")
-                                        if let w = asset.pixelWidth, let h = asset.pixelHeight {
-                                            Text("• \(w)×\(h)")
-                                        }
-                                    }
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                }
-
-                                Spacer()
-
-                                if let bytes = asset.exifInfo?.fileSizeInByte {
-                                    Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-                                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                            .padding(.vertical, 2)
+                    Section {
+                        ForEach(Array(assets.enumerated()), id: \.element.id) { idx, asset in
+                            row(asset, at: idx)
                         }
-                        .buttonStyle(.plain)
+                    } footer: {
+                        Text("Shows up to \(Self.limit) files, largest first.")
                     }
                 }
             }
         }
         .navigationTitle("Large Files")
-        .task {
+        .task(id: appState.timelineReloadToken) {
             await loadLargeFiles()
         }
         .refreshable {
             await loadLargeFiles()
+            if let loadError, !assets.isEmpty {
+                appState.showToast(loadError, icon: "exclamationmark.triangle.fill")
+            }
         }
+        .onChange(of: appState.lastChange) { _, change in
+            // Archived files stay: they take up space as well.
+            guard let change, change.removesFromLibrary, change.kind != .visibility(.archive) else { return }
+            assets.removeAll { change.assetIDs.contains($0.id) }
+        }
+    }
+
+    private func row(_ asset: Asset, at index: Int) -> some View {
+        Button {
+            let items = assets.map { TimelineItem(asset: $0) }
+            appState.activeViewer = ViewerPresentation(items: items, initialIndex: index)
+        } label: {
+            HStack(spacing: 14) {
+                AsyncAssetImage(
+                    resourceID: asset.id,
+                    variant: .thumbnail,
+                    thumbhash: asset.thumbhash,
+                    maxPixelSize: 180
+                )
+                .frame(width: 54, height: 54)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(asset.originalFileName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    HStack(spacing: 6) {
+                        Text(asset.isVideo ? "Video" : "Photo")
+                        if let w = asset.pixelWidth, let h = asset.pixelHeight {
+                            Text(verbatim: "• \(w) × \(h)")
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if let bytes = asset.exifInfo?.fileSizeInByte {
+                    Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .buttonStyle(.plain)
     }
 
     private func loadLargeFiles() async {
         guard let client = appState.activeClient else { return }
         isLoading = true
+        loadError = nil
         defer { isLoading = false }
-        if let fetched = try? await client.fetchLargeAssets(size: 60) {
-            assets = fetched
+        do {
+            assets = try await client.fetchLargeAssets(size: Self.limit).filter { appState.isShown($0) }
+        } catch is CancellationError {
+        } catch {
+            loadError = error.localizedDescription
         }
     }
 }

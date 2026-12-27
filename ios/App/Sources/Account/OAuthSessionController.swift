@@ -7,8 +7,9 @@ import UIKit
 /// Implements Immich's OAuth 2.0 + PKCE mobile sign-in flow using `ASWebAuthenticationSession`.
 @MainActor
 final class OAuthSessionController: NSObject, ASWebAuthenticationPresentationContextProviding {
-    static let callbackScheme = "lightwell"
-    static let redirectURI = "lightwell://oauth-callback"
+    /// Immich's own mobile address: administrators register it, and the server's redirect override replaces only it.
+    static let callbackScheme = "app.immich"
+    static let redirectURI = "app.immich:///oauth-callback"
 
     private var activeSession: ASWebAuthenticationSession?
 
@@ -33,12 +34,19 @@ final class OAuthSessionController: NSObject, ASWebAuthenticationPresentationCon
 
         let callbackURL = try await runWebAuthSession(url: authorizeURL)
         return try await client.finishOAuth(
-            callbackURL: callbackURL.absoluteString,
+            callbackURL: Self.normalized(callbackURL.absoluteString),
             state: state,
             codeVerifier: verifier
         )
     }
 
+    /// Some providers shorten the slashes; the server compares the address literally.
+    private static func normalized(_ callback: String) -> String {
+        guard let path = callback.range(of: "oauth-callback") else { return callback }
+        return redirectURI + callback[path.upperBound...]
+    }
+
+    /// Throws `CancellationError` when the user closes the window.
     private func runWebAuthSession(url: URL) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
             let session = ASWebAuthenticationSession(
@@ -48,7 +56,9 @@ final class OAuthSessionController: NSObject, ASWebAuthenticationPresentationCon
                 // `@Sendable`: the system does not promise to call this on the main thread.
                 Task { @MainActor in
                     self?.activeSession = nil
-                    if let error {
+                    if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
+                        continuation.resume(throwing: CancellationError())
+                    } else if let error {
                         continuation.resume(throwing: error)
                     } else if let callbackURL {
                         continuation.resume(returning: callbackURL)

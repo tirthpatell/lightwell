@@ -27,9 +27,10 @@ enum SidebarTab: Hashable {
     case album(String)
 }
 
-/// Adaptive root shell:
-/// - iPhone (compact width): 3-tab Liquid Glass bar (Photos, Collections, Search)
-/// - iPad (regular width): `.sidebarAdaptable` TabView with TabSections + live Albums in sidebar
+/// Root shell by device, not by width: turning a large iPhone or resizing a window must not swap the shell,
+/// which would throw away the open screen.
+/// - iPhone: 3-tab Liquid Glass bar (Photos, Collections, Search)
+/// - iPad: `.sidebarAdaptable` TabView with TabSections + live Albums in sidebar
 struct RootNavigationView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -45,7 +46,7 @@ struct RootNavigationView: View {
         ZStack(alignment: .bottom) {
             if appState.activeAccount == nil {
                 SignInView(isModal: false)
-            } else if horizontalSizeClass == .regular {
+            } else if UIDevice.current.userInterfaceIdiom == .pad {
                 iPadShell
                     .id(appState.activeAccount?.id)
             } else {
@@ -81,6 +82,12 @@ struct RootNavigationView: View {
         }
         .onChange(of: appState.biometricLock.isLocked) { updateLock(phase: scenePhase) }
         .onChange(of: appState.activeAccount?.id) { updateLock(phase: scenePhase) }
+        .onChange(of: appState.albums) { _, albums in
+            // Deleted, left, or of the previous account.
+            if case .album(let id) = sidebarSelection, !albums.contains(where: { $0.id == id }) {
+                sidebarSelection = .albums
+            }
+        }
         .onChange(of: appState.toast) { overlays.toastChanged(appState: appState) }
         .alert("Signed Out", isPresented: $state.isSessionExpired) {
             Button("Sign In") {
@@ -151,6 +158,12 @@ struct RootNavigationView: View {
 
     // MARK: - iPad Sidebar-Adaptable Shell
 
+    /// In a narrow window the tab bar would list every tab of the sections. There, "Collections" leads to them all;
+    /// only the one that is open stays, so its place is kept.
+    private func isHidden(_ tab: SidebarTab) -> Bool {
+        horizontalSizeClass == .compact && sidebarSelection != tab
+    }
+
     private var iPadShell: some View {
         TabView(selection: $sidebarSelection) {
             Tab("Photos", systemImage: "photo.on.rectangle.angled", value: SidebarTab.photos) {
@@ -171,18 +184,25 @@ struct RootNavigationView: View {
             }
 
             TabSection("Collections") {
-                Tab("Overview", systemImage: "square.grid.2x2", value: SidebarTab.collectionsOverview) {
+                Tab(
+                    horizontalSizeClass == .compact ? "Collections" : "Overview",
+                    systemImage: "square.grid.2x2",
+                    value: SidebarTab.collectionsOverview
+                ) {
                     NavigationStack { CollectionsView() }
                 }
                 Tab("Albums", systemImage: "rectangle.stack", value: SidebarTab.albums) {
                     NavigationStack { AlbumsView() }
                 }
+                .hidden(isHidden(.albums))
                 Tab("People", systemImage: "person.2", value: SidebarTab.people) {
                     NavigationStack { PeopleGridView() }
                 }
+                .hidden(isHidden(.people))
                 Tab("Map", systemImage: "map", value: SidebarTab.map) {
                     NavigationStack { MapExploreView() }
                 }
+                .hidden(isHidden(.map))
             }
 
             TabSection("Utilities") {
@@ -197,21 +217,27 @@ struct RootNavigationView: View {
                         )
                     }
                 }
+                .hidden(isHidden(.favorites))
                 Tab("Videos", systemImage: "video", value: SidebarTab.videos) {
                     NavigationStack { VideosScreen() }
                 }
+                .hidden(isHidden(.videos))
                 Tab("Tags", systemImage: "tag", value: SidebarTab.tags) {
                     NavigationStack { TagsView() }
                 }
+                .hidden(isHidden(.tags))
                 Tab("Shared Links", systemImage: "link", value: SidebarTab.sharedLinks) {
                     NavigationStack { SharedLinksView() }
                 }
+                .hidden(isHidden(.sharedLinks))
                 Tab("Duplicates", systemImage: "sparkles.rectangle.stack", value: SidebarTab.duplicates) {
                     NavigationStack { DuplicatesView() }
                 }
+                .hidden(isHidden(.duplicates))
                 Tab("Large Files", systemImage: "externaldrive", value: SidebarTab.largeFiles) {
                     NavigationStack { LargeFilesScreen() }
                 }
+                .hidden(isHidden(.largeFiles))
                 Tab("Archive", systemImage: "archivebox", value: SidebarTab.archive) {
                     NavigationStack {
                         TimelineScreen(
@@ -223,30 +249,36 @@ struct RootNavigationView: View {
                         )
                     }
                 }
+                .hidden(isHidden(.archive))
                 Tab("Locked Folder", systemImage: "lock", value: SidebarTab.locked) {
                     NavigationStack { LockedFolderScreen() }
                 }
-                Tab("Trash", systemImage: "trash", value: SidebarTab.trash) {
-                    NavigationStack {
-                        TimelineScreen(
-                            title: "Trash",
-                            filter: .trash,
-                            emptyIcon: "trash",
-                            emptyTitle: "Trash is Empty",
-                            emptyMessage: "Deleted photos stay in Trash before permanent removal."
-                        )
+                .hidden(isHidden(.locked))
+                if appState.isTrashEnabled || appState.trashCount > 0 {
+                    Tab("Trash", systemImage: "trash", value: SidebarTab.trash) {
+                        NavigationStack {
+                            TimelineScreen(
+                                title: "Trash",
+                                filter: .trash,
+                                emptyIcon: "trash",
+                                emptyTitle: "Trash is Empty",
+                                emptyMessage: "Deleted photos stay in Trash before permanent removal."
+                            )
+                        }
                     }
+                    .hidden(isHidden(.trash))
                 }
             }
 
             if !appState.albums.isEmpty {
-                TabSection("My Albums") {
+                TabSection("Albums") {
                     ForEach(appState.albums) { album in
                         Tab(album.albumName, systemImage: "photo.stack", value: SidebarTab.album(album.id)) {
                             NavigationStack {
                                 AlbumDetailScreen(album: album)
                             }
                         }
+                        .hidden(isHidden(.album(album.id)))
                     }
                 }
             }

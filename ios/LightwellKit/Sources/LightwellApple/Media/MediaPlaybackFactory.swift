@@ -56,18 +56,35 @@ public enum MediaPlaybackFactory {
     }
 
     /// Saves a downloaded local file (image or video) to the user's Apple Photos library.
-    public static func saveToPhotoLibrary(fileURL: URL, isVideo: Bool) async throws {
+    /// With `motionURL` it becomes a Live Photo. Returns false when Photos did not accept the pair and only the
+    /// still was saved, as happens with the motion photos of other phones.
+    @discardableResult
+    public static func saveToPhotoLibrary(fileURL: URL, isVideo: Bool, motionURL: URL? = nil) async throws -> Bool {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
             throw PhotoLibrarySaveError.permissionDenied
         }
-        try await PHPhotoLibrary.shared().performChanges {
+        if let motionURL {
+            do {
+                try await PHPhotoLibrary.shared().performChanges { @Sendable in
+                    let request = PHAssetCreationRequest.forAsset()
+                    request.addResource(with: .photo, fileURL: fileURL, options: nil)
+                    request.addResource(with: .pairedVideo, fileURL: motionURL, options: nil)
+                }
+                return true
+            } catch {
+                try await saveToPhotoLibrary(fileURL: fileURL, isVideo: false)
+                return false
+            }
+        }
+        try await PHPhotoLibrary.shared().performChanges { @Sendable in
             if isVideo {
                 PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
             } else {
                 PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: fileURL)
             }
         }
+        return true
     }
 }
 

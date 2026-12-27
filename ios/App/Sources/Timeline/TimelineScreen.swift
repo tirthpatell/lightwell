@@ -14,11 +14,10 @@ struct TimelineScreen: View {
     var emptyMessage: String = "Photos and videos from your Immich server will appear here."
 
     @State private var model: TimelineModel
-    @State private var showAddToAlbumSheet = false
-    @State private var contextAlbumAssetIDs: [String]?
-    @State private var showDeleteConfirm = false
-    @State private var showEmptyTrashConfirm = false
-    @State private var itemToDeletePermanently: TimelineItem?
+    @State private var albumPick: AlbumPick?
+    @State private var question: Question?
+    @State private var isAsking = false
+    @State private var isWorking = false
 
     init(
         title: String,
@@ -43,11 +42,12 @@ struct TimelineScreen: View {
             appState.activeAccount?.id.uuidString,
             appState.accountStore.resolvedActiveURL?.absoluteString,
             appState.timelineReloadToken.uuidString,
+            filter.cacheKey,
         ]
     }
 
     private var selectionCountTitle: String {
-        model.selectedIDs.isEmpty ? "Select Items" : "\(model.selectedIDs.count) Selected"
+        model.selectedItems.isEmpty ? "Select Items" : "\(model.selectedItems.count) Selected"
     }
 
     var body: some View {
@@ -57,266 +57,210 @@ struct TimelineScreen: View {
         .toolbar(model.isSelecting ? .hidden : .visible, for: .tabBar)
         .toolbar {
             if model.isSelecting {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Cancel") {
-                        withAnimation(.snappy) { model.clearSelection() }
-                    }
-                }
-
-                ToolbarItemGroup(placement: .bottomBar) {
-                    let ids = Array(model.selectedIDs)
-                    if filter == .trash {
-                        Button {
-                            Task {
-                                do {
-                                    try await model.restoreAssets(ids: ids)
-                                    model.clearSelection()
-                                    appState.notifyLibraryChanged()
-                                    appState.showToast("Restored \(ids.count) item\(ids.count == 1 ? "" : "s")")
-                                } catch {
-                                    appState.showError(error)
-                                }
-                            }
-                        } label: {
-                            Label("Restore", systemImage: "arrow.uturn.backward")
-                        }
-                        .disabled(ids.isEmpty)
-
-                        Spacer()
-                    } else {
-                        Button {
-                            Task {
-                                do {
-                                    try await model.setFavorite(true, for: ids)
-                                    model.clearSelection()
-                                    appState.showToast("Added to Favorites")
-                                } catch {
-                                    appState.showError(error)
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "heart")
-                        }
-                        .disabled(ids.isEmpty)
-                        .accessibilityLabel("Favorite")
-
-                        Spacer()
-
-                        Button {
-                            showAddToAlbumSheet = true
-                        } label: {
-                            Image(systemName: "rectangle.stack.badge.plus")
-                        }
-                        .disabled(ids.isEmpty)
-                        .accessibilityLabel("Add to Album")
-
-                        if ids.count >= 2 {
-                            Spacer()
-
-                            Button {
-                                Task {
-                                    guard let client = appState.activeClient else { return }
-                                    do {
-                                        _ = try await client.createStack(assetIDs: ids)
-                                        Haptics.success()
-                                        model.clearSelection()
-                                        appState.notifyLibraryChanged()
-                                        appState.showToast("Stacked \(ids.count) photos", icon: "square.stack.fill")
-                                    } catch {
-                                        Haptics.error()
-                                        appState.showError(error)
-                                    }
-                                }
-                            } label: {
-                                Image(systemName: "square.stack.3d.up")
-                            }
-                            .accessibilityLabel("Stack Selected")
-                        }
-
-                        Spacer()
-
-                        Button {
-                            Task {
-                                do {
-                                    let target: AssetVisibility = (filter == .archive) ? .timeline : .archive
-                                    try await model.setVisibility(target, for: ids)
-                                    model.clearSelection()
-                                    appState.notifyLibraryChanged()
-                                    appState.showToast(target == .archive ? "Archived" : "Unarchived")
-                                } catch {
-                                    appState.showError(error)
-                                }
-                            }
-                        } label: {
-                            Image(systemName: filter == .archive ? "tray.and.arrow.up" : "archivebox")
-                        }
-                        .disabled(ids.isEmpty)
-                        .accessibilityLabel(filter == .archive ? "Unarchive" : "Archive")
-
-                        Spacer()
-                    }
-
-                    Button(role: .destructive) {
-                        showDeleteConfirm = true
-                    } label: {
-                        Image(systemName: "trash")
-                    }
-                    .disabled(ids.isEmpty)
-                    .accessibilityLabel("Delete")
-                }
+                selectionToolbar
             } else {
-                if showsAccountButton {
-                    ToolbarItemGroup(placement: .topBarTrailing) {
-                        Button {
-                            withAnimation(.snappy) { model.isSelecting = true }
-                        } label: {
-                            Text("Select")
-                        }
-                        .disabled(model.totalAssetCount == 0)
-
-                        accountAvatarButton
-                    }
-                } else {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Menu {
-                            if model.totalAssetCount > 0 {
-                                Button {
-                                    withAnimation(.snappy) { model.isSelecting = true }
-                                } label: {
-                                    Label("Select", systemImage: "checkmark.circle")
-                                }
-                            }
-                            if filter == .trash, model.totalAssetCount > 0 {
-                                Button(role: .destructive) {
-                                    showEmptyTrashConfirm = true
-                                } label: {
-                                    Label("Empty Trash", systemImage: "trash.slash")
-                                }
-                            }
-                            Button {
-                                Task { await model.load(forceNetwork: true) }
-                            } label: {
-                                Label("Refresh", systemImage: "arrow.clockwise")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                        }
-                    }
-                }
+                browsingToolbar
             }
         }
         .task(id: reloadID) {
             await model.bind(
                 accountID: appState.activeAccount?.id,
                 client: appState.activeClient,
-                cache: appState.timelineCache
+                cache: appState.timelineCache,
+                filter: filter
             )
         }
-        .sheet(isPresented: $showAddToAlbumSheet) {
-            AddToAlbumPickerSheet(assetIDs: Array(model.selectedIDs)) {
-                model.clearSelection()
-            }
+        .onChange(of: appState.lastChange) { _, change in
+            if let change { model.apply(change) }
         }
-        .sheet(isPresented: Binding(
-            get: { contextAlbumAssetIDs != nil },
-            set: { if !$0 { contextAlbumAssetIDs = nil } }
-        )) {
-            if let ids = contextAlbumAssetIDs {
-                AddToAlbumPickerSheet(assetIDs: ids) {
-                    contextAlbumAssetIDs = nil
-                }
-            }
+        .onChange(of: model.hasLostElevation) { _, isLost in
+            if isLost { appState.lockLockedFolder() }
+        }
+        .sheet(item: $albumPick) { pick in
+            AddToAlbumPickerSheet(assetIDs: pick.assetIDs) { model.clearSelection() }
         }
         .confirmationDialog(
-            filter == .trash ? "Permanently Delete Selected?" : "Move Selected to Trash?",
-            isPresented: $showDeleteConfirm,
-            titleVisibility: .visible
-        ) {
-            Button(
-                filter == .trash ? "Delete Permanently" : "Move to Trash",
-                role: .destructive
-            ) {
-                let ids = Array(model.selectedIDs)
-                Task {
-                    do {
-                        try await model.deleteAssets(ids: ids, force: filter == .trash)
-                        model.clearSelection()
-                        appState.notifyLibraryChanged()
-                        appState.showToast(filter == .trash ? "Deleted permanently" : "Moved to Trash")
-                    } catch {
-                        appState.showError(error)
-                    }
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
-        .confirmationDialog(
-            "Delete Permanently?",
-            isPresented: Binding(
-                get: { itemToDeletePermanently != nil },
-                set: { if !$0 { itemToDeletePermanently = nil } }
-            ),
+            question?.title ?? "",
+            isPresented: $isAsking,
             titleVisibility: .visible,
-            presenting: itemToDeletePermanently
-        ) { item in
-            Button("Delete Permanently", role: .destructive) {
-                Task {
-                    do {
-                        try await model.deleteAssets(ids: [item.id], force: true)
-                        appState.notifyLibraryChanged()
-                        appState.showToast("Deleted permanently", icon: "trash.fill")
-                    } catch {
-                        Haptics.error()
-                        appState.showError(error)
-                    }
-                }
+            presenting: question
+        ) { question in
+            ForEach(question.choices) { choice in
+                Button(choice.title, role: choice.role, action: choice.action)
             }
             Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("This item will be removed from your Immich server and can’t be restored.")
+        } message: { question in
+            Text(question.message)
         }
-        .confirmationDialog(
-            "Empty Trash?",
-            isPresented: $showEmptyTrashConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Empty Trash", role: .destructive) {
-                Task {
-                    guard let client = appState.activeClient else { return }
-                    do {
-                        _ = try await client.emptyTrash()
-                        await model.load(forceNetwork: true)
-                        appState.notifyLibraryChanged()
-                        appState.showToast("Trash emptied")
-                    } catch {
-                        appState.showError(error)
+    }
+
+    // MARK: - Toolbars
+
+    @ToolbarContentBuilder
+    private var browsingToolbar: some ToolbarContent {
+        if showsAccountButton {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Select") {
+                    withAnimation(.snappy) { model.isSelecting = true }
+                }
+                .disabled(model.buckets.isEmpty)
+
+                accountAvatarButton
+            }
+        } else {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    if !model.buckets.isEmpty {
+                        Button {
+                            withAnimation(.snappy) { model.isSelecting = true }
+                        } label: {
+                            Label("Select", systemImage: "checkmark.circle")
+                        }
+                        if filter == .trash {
+                            Button(role: .destructive) {
+                                askToEmptyTrash()
+                            } label: {
+                                Label("Empty Trash", systemImage: "trash.slash")
+                            }
+                        }
                     }
+                    Button {
+                        Task { await refresh() }
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
                 }
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("All items in Trash will be permanently deleted from your Immich server.")
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var selectionToolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button("Cancel") {
+                withAnimation(.snappy) { model.clearSelection() }
+            }
+        }
+
+        ToolbarItemGroup(placement: .bottomBar) {
+            let selected = model.selectedItems
+            let own = selected.filter { appState.isOwn($0.ownerID) }
+
+            switch filter {
+            case .trash:
+                Button("Restore", systemImage: "arrow.uturn.backward") {
+                    request(.restored, on: selected)
+                }
+                .labelStyle(.titleAndIcon)
+                .disabled(isWorking || selected.isEmpty)
+            case .locked:
+                Button("Remove from Locked Folder", systemImage: "lock.open") {
+                    request(.visibility(.timeline), on: selected)
+                }
+                .labelStyle(.titleAndIcon)
+                .disabled(isWorking || selected.isEmpty)
+            default:
+                libraryButtons(selected: selected, own: own)
+            }
+
+            Spacer()
+
+            Button(canRemoveFromAlbum ? "Remove or Delete" : "Delete", systemImage: "trash", role: .destructive) {
+                if canRemoveFromAlbum {
+                    askToRemoveFromAlbum(selected, deletable: own)
+                } else {
+                    request(deletion, on: own, leftOut: selected.count - own.count)
+                }
+            }
+            .disabled(isWorking || (canRemoveFromAlbum ? selected.isEmpty : own.isEmpty))
         }
     }
 
     @ViewBuilder
+    private func libraryButtons(selected: [TimelineItem], own: [TimelineItem]) -> some View {
+        let leftOut = selected.count - own.count
+        let unfavorites = own.isEmpty ? filter == .favorites : own.allSatisfy(\.isFavorite)
+        let unarchives = own.isEmpty ? filter == .archive : own.allSatisfy { $0.visibility == .archive }
+
+        Button(
+            unfavorites ? "Remove from Favorites" : "Favorite",
+            systemImage: unfavorites ? "heart.slash" : "heart"
+        ) {
+            request(.favorite(!unfavorites), on: own, leftOut: leftOut)
+        }
+        .disabled(isWorking || own.isEmpty)
+
+        Spacer()
+
+        Button("Add to Album", systemImage: "rectangle.stack.badge.plus") {
+            albumPick = AlbumPick(assetIDs: selected.map(\.id))
+        }
+        .disabled(isWorking || selected.isEmpty)
+
+        Spacer()
+
+        Button("Stack Selected", systemImage: "square.stack.3d.up") {
+            stack(own, leftOut: leftOut)
+        }
+        .disabled(isWorking || own.count < 2)
+
+        Spacer()
+
+        Button(
+            unarchives ? "Unarchive" : "Archive",
+            systemImage: unarchives ? "tray.and.arrow.up" : "archivebox"
+        ) {
+            request(.visibility(unarchives ? .timeline : .archive), on: own, leftOut: leftOut)
+        }
+        .disabled(isWorking || own.isEmpty)
+    }
+
+    // MARK: - Content
+
+    @ViewBuilder
     private var contentView: some View {
         if let account = appState.activeAccount, let client = appState.activeClient {
-            if model.isLoadingInitial && model.buckets.isEmpty {
-                ProgressView("Loading Library…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let error = model.errorMessage, model.buckets.isEmpty {
+            if !model.buckets.isEmpty {
+                TimelineCollectionView(
+                    model: model,
+                    accountID: account.id,
+                    client: client,
+                    imagePipeline: appState.imagePipeline,
+                    revision: model.revision,
+                    loadCount: model.loadCount,
+                    isSelecting: model.isSelecting,
+                    selectedIDs: model.selectedIDs,
+                    onSelectItem: { timeBucket, item in
+                        if let viewer = model.viewerContext(
+                            startingAt: timeBucket,
+                            item: item,
+                            isCurrentAccount: { appState.activeAccount?.id == account.id }
+                        ) {
+                            appState.activeViewer = viewer
+                        }
+                    },
+                    onToggleSelection: { model.toggleSelection(of: $0) },
+                    menuActions: { menuActions(for: $0) },
+                    onRefresh: {
+                        await refresh()
+                        Task { await appState.refreshActiveAccountMetadata() }
+                    }
+                )
+                .ignoresSafeArea(edges: .bottom)
+            } else if let error = model.errorMessage {
                 ContentUnavailableView {
                     Label("Unable to Load", systemImage: "wifi.exclamationmark")
                 } description: {
                     Text(error)
                 } actions: {
                     Button("Try Again") {
-                        Task { await model.load(forceNetwork: true) }
+                        Task { await model.load() }
                     }
                     .buttonStyle(.borderedProminent)
                 }
-            } else if model.buckets.isEmpty {
+            } else if model.hasLoaded {
                 ContentUnavailableView {
                     Label(emptyTitle, systemImage: emptyIcon)
                 } description: {
@@ -330,31 +274,8 @@ struct TimelineScreen: View {
                     }
                 }
             } else {
-                TimelineCollectionView(
-                    model: model,
-                    accountID: account.id,
-                    client: client,
-                    imagePipeline: appState.imagePipeline,
-                    revision: model.revision,
-                    isSelecting: model.isSelecting,
-                    selectedIDs: model.selectedIDs,
-                    onSelectItem: { timeBucket, item in
-                        if let viewer = model.viewerContext(startingAt: timeBucket, item: item) {
-                            appState.activeViewer = viewer
-                        }
-                    },
-                    onToggleSelection: { assetID in
-                        model.toggleSelection(for: assetID)
-                    },
-                    onContextAction: { item, action in
-                        handleContextAction(item: item, action: action)
-                    },
-                    onRefresh: {
-                        await model.load(forceNetwork: true)
-                        Task { await appState.refreshActiveAccountMetadata() }
-                    }
-                )
-                .ignoresSafeArea(edges: .bottom)
+                ProgressView("Loading Library…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         } else if let account = appState.activeAccount {
             ContentUnavailableView {
@@ -395,74 +316,367 @@ struct TimelineScreen: View {
         .accessibilityLabel("Account and Settings")
     }
 
-    private func handleContextAction(item: TimelineItem, action: TimelineContextAction) {
-        switch action {
-        case .toggleFavorite:
-            let next = !item.isFavorite
-            Haptics.favorite(added: next)
-            Task {
-                do {
-                    try await model.setFavorite(next, for: [item.id])
-                    appState.showToast(next ? "Added to Favorites" : "Removed from Favorites", icon: next ? "heart.fill" : "heart.slash")
-                } catch {
-                    Haptics.error()
-                    appState.showError(error)
-                }
-            }
-        case .addToAlbum:
-            Haptics.selection()
-            contextAlbumAssetIDs = [item.id]
-        case .toggleArchive:
-            Haptics.lightImpact()
-            let target: AssetVisibility = item.visibility == .archive ? .timeline : .archive
-            Task {
-                do {
-                    try await model.setVisibility(target, for: [item.id])
-                    appState.notifyLibraryChanged()
-                    appState.showToast(target == .archive ? "Archived" : "Unarchived", icon: "archivebox.fill")
-                } catch {
-                    Haptics.error()
-                    appState.showError(error)
-                }
-            }
-        case .restore:
-            Haptics.lightImpact()
-            Task {
-                do {
-                    try await model.restoreAssets(ids: [item.id])
-                    appState.notifyLibraryChanged()
-                    appState.showToast("Restored", icon: "arrow.uturn.backward")
-                } catch {
-                    Haptics.error()
-                    appState.showError(error)
-                }
-            }
-        case .deletePermanently:
-            Haptics.warning()
-            itemToDeletePermanently = item
+    /// A refresh the user asked for says when it failed. Without photos the screen itself shows the error.
+    private func refresh() async {
+        if let error = await model.load(), !model.buckets.isEmpty { report(error) }
+    }
+
+    // MARK: - What the user may do
+
+    /// Trash cannot hold locked photos: the server would hide them there and still erase them later.
+    private var deletion: LibraryChange.Kind {
+        filter == .trash || filter == .locked || !appState.isTrashEnabled ? .deleted : .trashed
+    }
+
+    private var canRemoveFromAlbum: Bool {
+        guard case .album(let id, _) = filter, let album = appState.albums.first(where: { $0.id == id })
+        else { return false }
+        return appState.role(in: album) != .viewer
+    }
+
+    private func menuActions(for item: TimelineItem) -> [TimelineMenuAction] {
+        let delete = TimelineMenuAction(
+            title: deletion == .deleted ? "Delete Permanently…" : "Move to Trash",
+            systemImage: deletion == .deleted ? "trash.slash" : "trash",
+            isDestructive: true
+        ) { request(deletion, on: [item]) }
+
+        switch filter {
         case .trash:
-            Haptics.warning()
-            Task {
-                do {
-                    try await model.deleteAssets(ids: [item.id])
-                    appState.notifyLibraryChanged()
-                    appState.showToast("Moved to Trash", icon: "trash.fill")
-                } catch {
-                    Haptics.error()
-                    appState.showError(error)
+            return [
+                TimelineMenuAction(title: "Restore", systemImage: "arrow.uturn.backward") {
+                    request(.restored, on: [item])
+                },
+                delete,
+            ]
+        case .locked:
+            return [
+                TimelineMenuAction(title: "Remove from Locked Folder", systemImage: "lock.open") {
+                    request(.visibility(.timeline), on: [item])
+                },
+                delete,
+            ]
+        default:
+            let isOwn = appState.isOwn(item.ownerID)
+            var actions: [TimelineMenuAction] = []
+            if isOwn {
+                actions.append(TimelineMenuAction(
+                    title: item.isFavorite ? "Remove from Favorites" : "Favorite",
+                    systemImage: item.isFavorite ? "heart.slash" : "heart"
+                ) { request(.favorite(!item.isFavorite), on: [item]) })
+            }
+            actions.append(TimelineMenuAction(title: "Add to Album", systemImage: "rectangle.stack.badge.plus") {
+                albumPick = AlbumPick(assetIDs: [item.id])
+            })
+            if isOwn {
+                let isArchived = item.visibility == .archive
+                actions.append(TimelineMenuAction(
+                    title: isArchived ? "Unarchive" : "Archive",
+                    systemImage: isArchived ? "tray.and.arrow.up" : "archivebox"
+                ) { request(.visibility(isArchived ? .timeline : .archive), on: [item]) })
+            }
+            if canRemoveFromAlbum {
+                actions.append(TimelineMenuAction(
+                    title: "Remove from Album",
+                    systemImage: "rectangle.stack.badge.minus"
+                ) { askToRemoveFromAlbum([item], deletable: []) })
+            }
+            if isOwn { actions.append(delete) }
+            return actions
+        }
+    }
+
+    // MARK: - Questions
+
+    /// The server marks stacks in the main timeline only. In the Trash and the Locked Folder nothing else gets hidden.
+    private var knowsStacks: Bool {
+        [.timeline, .timelineWithPartners, .trash, .locked].contains(filter)
+    }
+
+    /// Asks first where something gets lost, and which photos are meant when a stack is involved.
+    private func request(
+        _ kind: LibraryChange.Kind,
+        on items: [TimelineItem],
+        leftOut: Int = 0,
+        hasCheckedStacks: Bool = false
+    ) {
+        guard !items.isEmpty else { return }
+        let count = items.count
+        let these = count == 1 ? "" : " \(counted(count, "Item"))"
+        var title = ""
+        var button = ""
+        var message: [String] = []
+
+        switch kind {
+        case .trashed:
+            title = "Move\(these) to Trash?"
+            button = "Move to Trash"
+            message.append("You can restore from Trash until your server empties it.")
+        case .deleted:
+            title = "Delete\(these) Permanently?"
+            button = "Delete Permanently"
+            message.append("This deletes from your Immich server and can’t be undone.")
+            if filter != .trash, !appState.isTrashEnabled { message.append("Trash is turned off on your server.") }
+        case .visibility(.timeline) where filter == .locked:
+            title = "Remove\(these) from Locked Folder?"
+            button = "Remove from Locked Folder"
+            message.append("Visible in your timeline again, without a PIN.")
+        case .visibility(.archive):
+            title = "Archive\(these)?"
+            button = "Archive"
+        default:
+            break
+        }
+
+        if hidesPhotos(kind), !knowsStacks, !hasCheckedStacks {
+            run { client in
+                let checked = try await StackActions.addingStacks(to: items, client: client)
+                return { request(kind, on: checked, leftOut: leftOut, hasCheckedStacks: true) }
+            }
+            return
+        }
+        let stacks = hidesPhotos(kind) ? items.filter { $0.stackCount > 1 && $0.stackID != nil } : []
+        guard !message.isEmpty || !stacks.isEmpty else {
+            perform(kind, on: items, leftOut: leftOut)
+            return
+        }
+
+        if leftOut > 0 {
+            message.append("\(counted(leftOut, "item")) of other people \(leftOut == 1 ? "is" : "are") left out.")
+        }
+        let role: ButtonRole? = hidesPhotos(kind) && kind != .visibility(.archive) ? .destructive : nil
+        if stacks.isEmpty {
+            ask(title, message, [Choice(title: button, role: role) { perform(kind, on: items, leftOut: leftOut) }])
+        } else {
+            let total = stacks.reduce(count) { $0 + $1.stackCount - 1 }
+            message.append(
+                count == 1
+                    ? "This is the cover of a stack. Its other photos can stay in your timeline."
+                    : "The selection includes stacks. Their other photos can stay in your timeline."
+            )
+            ask(title, message, [
+                Choice(title: count == 1 ? "Only This Photo" : "Only the \(count) Selected", role: role) {
+                    perform(kind, on: items, leftOut: leftOut)
+                },
+                Choice(title: count == 1 ? "All \(total) Photos" : "All \(total), Including Stacks", role: role) {
+                    perform(kind, on: items, wholeStacks: true, leftOut: leftOut)
+                },
+            ])
+        }
+    }
+
+    /// Offers deleting as well when the trash button brought us here: `deletable` are the user's own ones.
+    private func askToRemoveFromAlbum(_ items: [TimelineItem], deletable: [TimelineItem]) {
+        guard !items.isEmpty else { return }
+        var choices = [Choice(title: "Remove from Album", role: nil) { removeFromAlbum(items) }]
+        var message = ["Photos removed from this album stay in the library."]
+        if !deletable.isEmpty {
+            let leftOut = items.count - deletable.count
+            let kind = deletion
+            choices.append(Choice(title: kind == .deleted ? "Delete Permanently" : "Move to Trash", role: .destructive) {
+                perform(kind, on: deletable, leftOut: leftOut)
+            })
+            message.append(
+                kind == .deleted
+                    ? "Deleting takes them out of the library. It can’t be undone: Trash is turned off on your server."
+                    : "Moving them to Trash takes them out of the library and all albums."
+            )
+            if leftOut > 0 { message.append("Only your own photos (\(deletable.count)) can be deleted.") }
+        }
+        let these = items.count == 1 ? "" : " \(counted(items.count, "Item"))"
+        ask(deletable.isEmpty ? "Remove\(these) from Album?" : "Remove or Delete\(these)?", message, choices)
+    }
+
+    private func askToEmptyTrash() {
+        ask("Empty Trash?", ["Everything in Trash will be deleted from your Immich server. This can’t be undone."], [
+            Choice(title: "Empty Trash", role: .destructive) { emptyTrash() },
+        ])
+    }
+
+    private func ask(_ title: String, _ message: [String], _ choices: [Choice]) {
+        question = Question(title: title, message: message.joined(separator: " "), choices: choices)
+        isAsking = true
+    }
+
+    // MARK: - Changes
+
+    private func hidesPhotos(_ kind: LibraryChange.Kind) -> Bool {
+        LibraryChange(kind: kind, assetIDs: []).removesFromLibrary
+    }
+
+    private func perform(
+        _ kind: LibraryChange.Kind,
+        on items: [TimelineItem],
+        wholeStacks: Bool = false,
+        leftOut: Int
+    ) {
+        if case .favorite(let isAdded) = kind { Haptics.favorite(added: isAdded) } else { Haptics.lightImpact() }
+        run { client in
+            var ids = items.map(\.id)
+            if hidesPhotos(kind) {
+                for item in items where item.stackCount > 1 {
+                    guard let stackID = item.stackID else { continue }
+                    if wholeStacks {
+                        ids += try await StackActions.memberIDs(of: stackID, client: client).filter { $0 != item.id }
+                    } else {
+                        try await StackActions.handOverCover(of: stackID, from: item.id, client: client)
+                    }
                 }
             }
+            switch kind {
+            case .trashed: try await client.deleteAssets(ids: ids)
+            case .deleted: try await client.deleteAssets(ids: ids, force: true)
+            case .restored: _ = try await client.restoreAssets(ids: ids)
+            case .visibility(let visibility):
+                try await client.updateAssets(BulkUpdateAssetsRequest(ids: ids, visibility: visibility))
+            case .favorite(let isFavorite): try await model.setFavorite(isFavorite, for: ids, client: client)
+            case .edited: break
+            }
+            let changed = ids
+            return {
+                model.clearSelection()
+                appState.libraryChanged(kind, assetIDs: changed)
+                let (message, icon) = success(kind, count: changed.count)
+                appState.showToast(message + Self.note(leftOut: leftOut), icon: icon)
+            }
+        }
+    }
+
+    private func success(_ kind: LibraryChange.Kind, count: Int) -> (message: String, icon: String) {
+        let these = count == 1 ? "" : " \(counted(count, "item"))"
+        return switch kind {
+        case .trashed: ("Moved\(these) to Trash", "trash.fill")
+        case .deleted: ("Deleted\(these) permanently", "trash.fill")
+        case .restored: ("Restored\(these)", "arrow.uturn.backward")
+        case .favorite(true): ("Added\(these) to Favorites", "heart.fill")
+        case .favorite(false): ("Removed\(these) from Favorites", "heart.slash")
+        case .visibility(.archive): ("Archived\(these)", "archivebox.fill")
+        case .visibility: filter == .locked
+            ? ("Removed\(these) from Locked Folder", "lock.open.fill")
+            : ("Unarchived\(these)", "tray.and.arrow.up.fill")
+        case .edited: ("Saved", "checkmark.circle.fill")
+        }
+    }
+
+    private static func note(leftOut: Int) -> String {
+        guard leftOut > 0 else { return "" }
+        return ". \(counted(leftOut, "item")) of other people \(leftOut == 1 ? "was" : "were") left out"
+    }
+
+    private func stack(_ items: [TimelineItem], leftOut: Int) {
+        run { client in
+            // The server makes the first one the cover.
+            _ = try await client.createStack(assetIDs: items.map(\.id))
+            return {
+                Haptics.success()
+                model.clearSelection()
+                appState.notifyLibraryChanged()
+                appState.showToast(
+                    "Stacked \(counted(items.count, "photo")), the first one selected on top" + Self.note(leftOut: leftOut),
+                    icon: "square.stack.fill"
+                )
+            }
+        }
+    }
+
+    private func removeFromAlbum(_ items: [TimelineItem]) {
+        guard case .album(let albumID, _) = filter else { return }
+        run { client in
+            let results = try await client.removeAssetsFromAlbum(albumID: albumID, assetIDs: items.map(\.id))
+            // "not_found": somebody else has already taken it out.
+            let removed = results.filter { $0.success || $0.error == "not_found" }.map(\.id)
+            let refused = results.count - removed.count
+            return {
+                if !removed.isEmpty {
+                    model.remove(Set(removed))
+                    model.clearSelection()
+                    appState.notifyLibraryChanged()
+                }
+                guard refused > 0 else {
+                    let these = removed.count == 1 ? "" : " \(counted(removed.count, "item"))"
+                    appState.showToast("Removed\(these) from the album, still in the library")
+                    return
+                }
+                Haptics.error()
+                let start = removed.isEmpty ? "" : "Removed \(counted(removed.count, "item")). "
+                appState.showToast(
+                    start + "Only the album’s owner can remove \(counted(refused, "item")) of other people",
+                    icon: "exclamationmark.triangle.fill"
+                )
+            }
+        }
+    }
+
+    private func emptyTrash() {
+        run { client in
+            let ids = model.loadedIDs
+            let count = try await client.emptyTrash().count
+            return {
+                if ids.isEmpty {
+                    appState.notifyLibraryChanged()
+                } else {
+                    appState.libraryChanged(.deleted, assetIDs: ids)
+                }
+                appState.showToast(count > 0 ? "Deleted \(counted(count, "item")) permanently" : "Trash emptied", icon: "trash.fill")
+            }
+        }
+    }
+
+    /// Runs a request; what it returns updates the screens, unless the account was switched meanwhile.
+    private func run(_ request: @escaping @MainActor (ImmichClient) async throws -> (@MainActor () -> Void)) {
+        guard let client = appState.activeClient else { return }
+        let accountID = appState.activeAccount?.id
+        isWorking = true
+        Task {
+            do {
+                let finish = try await request(client)
+                // Before `finish`: it may start the next request.
+                isWorking = false
+                if appState.activeAccount?.id == accountID { finish() }
+            } catch {
+                isWorking = false
+                guard appState.activeAccount?.id == accountID else { return }
+                Haptics.error()
+                report(error)
+            }
+        }
+    }
+
+    private func report(_ error: any Error) {
+        if filter == .locked, TimelineModel.isLostElevation(error) {
+            appState.lockLockedFolder()
+            appState.showToast("The Locked Folder has locked itself. Enter your PIN again.", icon: "lock.fill")
+        } else {
+            appState.showError(error)
         }
     }
 }
 
-enum TimelineContextAction {
-    case toggleFavorite
-    case addToAlbum
-    case toggleArchive
-    case trash
-    case restore
-    case deletePermanently
+private struct AlbumPick: Identifiable {
+    let id = UUID()
+    let assetIDs: [String]
+}
+
+private struct Question {
+    let title: String
+    let message: String
+    let choices: [Choice]
+}
+
+private struct Choice: Identifiable {
+    let title: String
+    let role: ButtonRole?
+    let action: @MainActor () -> Void
+
+    var id: String { title }
+}
+
+/// An entry of the grid's long-press menu.
+struct TimelineMenuAction {
+    let title: String
+    let systemImage: String
+    var isDestructive = false
+    let perform: @MainActor () -> Void
 }
 
 /// Reusable sheet to add one or more assets to an existing or newly created album.
@@ -475,6 +689,11 @@ struct AddToAlbumPickerSheet: View {
 
     @State private var newAlbumName = ""
     @State private var isWorking = false
+
+    /// Viewers of a shared album may not add to it.
+    private var albums: [Album] {
+        appState.albums.filter { appState.role(in: $0) != .viewer }
+    }
 
     var body: some View {
         NavigationStack {
@@ -489,9 +708,12 @@ struct AddToAlbumPickerSheet: View {
                     }
                 }
 
-                if !appState.albums.isEmpty {
+                if albums.isEmpty {
+                    ListPlaceholder(list: .albums) { EmptyView() }
+                        .listRowBackground(Color.clear)
+                } else {
                     Section("Existing Albums") {
-                        ForEach(appState.albums) { album in
+                        ForEach(albums) { album in
                             Button {
                                 Task { await add(to: album) }
                             } label: {
@@ -514,7 +736,7 @@ struct AddToAlbumPickerSheet: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(album.albumName)
                                             .foregroundStyle(.primary)
-                                        Text("\(album.assetCount) items")
+                                        Text(counted(album.assetCount, "item"))
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
@@ -541,11 +763,27 @@ struct AddToAlbumPickerSheet: View {
         isWorking = true
         defer { isWorking = false }
         do {
-            _ = try await client.addAssetsToAlbum(albumID: album.id, assetIDs: assetIDs)
-            await appState.refreshCounts()
-            appState.showToast("Added to \(album.albumName)")
-            onComplete()
-            dismiss()
+            let outcome = BulkOutcome(try await client.addAssetsToAlbum(albumID: album.id, assetIDs: assetIDs))
+            guard outcome.succeeded + outcome.alreadyThere > 0 else {
+                refused("Your server refused to add \(assetIDs.count == 1 ? "this photo" : "these photos"). Photos of other people or from the Locked Folder can’t always be added.")
+                return
+            }
+            if outcome.succeeded == 0, outcome.refused == 0 {
+                appState.showToast("Already in \(album.albumName)", icon: "info.circle.fill")
+            } else {
+                var parts: [String] = []
+                if outcome.succeeded > 0 {
+                    let these = assetIDs.count == 1 ? "" : " \(counted(outcome.succeeded, "item"))"
+                    parts.append("Added\(these) to \(album.albumName)")
+                }
+                if outcome.alreadyThere > 0 { parts.append("\(outcome.alreadyThere.formatted()) already there") }
+                if outcome.refused > 0 { parts.append("\(outcome.refused.formatted()) refused by your server") }
+                appState.showToast(
+                    parts.joined(separator: ", "),
+                    icon: outcome.refused > 0 ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+                )
+            }
+            finish()
         } catch {
             appState.showError(error)
         }
@@ -558,13 +796,29 @@ struct AddToAlbumPickerSheet: View {
         isWorking = true
         defer { isWorking = false }
         do {
-            _ = try await client.createAlbum(CreateAlbumRequest(albumName: name, assetIds: assetIDs))
-            await appState.refreshCounts()
-            appState.showToast("Created \"\(name)\"")
-            onComplete()
-            dismiss()
+            let album = try await client.createAlbum(CreateAlbumRequest(albumName: name, assetIds: assetIDs))
+            // The server leaves out photos it refuses without saying so.
+            if album.assetCount >= assetIDs.count {
+                appState.showToast("Created “\(name)” with \(counted(album.assetCount, "item"))")
+            } else if album.assetCount > 0 {
+                refused("Created “\(name)” with \(album.assetCount.formatted()) of \(counted(assetIDs.count, "item")). Your server refused the others.")
+            } else {
+                refused("Created “\(name)”, but it is empty: your server refused to add the photos.")
+            }
+            finish()
         } catch {
             appState.showError(error)
         }
+    }
+
+    private func refused(_ message: String) {
+        Haptics.error()
+        appState.showToast(message, icon: "exclamationmark.triangle.fill")
+    }
+
+    private func finish() {
+        Task { await appState.refreshCounts() }
+        onComplete()
+        dismiss()
     }
 }

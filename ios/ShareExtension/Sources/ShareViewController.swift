@@ -41,20 +41,22 @@ private struct ShareUploadSheetView: View {
     @State private var statusText = "Preparing shared media…"
     @State private var uploadedCount = 0
     @State private var duplicateCount = 0
+    @State private var restoredCount = 0
     @State private var failedCount = 0
     @State private var totalCount = 0
     @State private var isFinished = false
     @State private var errorMessage: String?
 
-    private var hasFailureOnly: Bool {
-        errorMessage != nil || (isFinished && failedCount > 0 && uploadedCount == 0 && duplicateCount == 0)
-    }
+    private var settledCount: Int { uploadedCount + duplicateCount + restoredCount }
+
+    private var hasFailure: Bool { errorMessage != nil || failedCount > 0 }
 
     private var headingText: String {
         if !isFinished {
             return "Uploading to Immich"
         }
-        return hasFailureOnly ? "Couldn’t Upload" : "Upload Complete"
+        guard hasFailure else { return "Upload Complete" }
+        return settledCount > 0 ? "Some Items Weren’t Uploaded" : "Couldn’t Upload"
     }
 
     var body: some View {
@@ -67,9 +69,9 @@ private struct ShareUploadSheetView: View {
                         .fill(Color.accentColor.opacity(0.14))
                         .frame(width: 72, height: 72)
                     if isFinished {
-                        Image(systemName: hasFailureOnly ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        Image(systemName: hasFailure ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                             .font(.system(size: 38))
-                            .foregroundStyle(hasFailureOnly ? .orange : .green)
+                            .foregroundStyle(hasFailure ? .orange : .green)
                     } else {
                         ProgressView()
                             .scaleEffect(1.3)
@@ -86,7 +88,7 @@ private struct ShareUploadSheetView: View {
                 }
 
                 if totalCount > 0 && !isFinished {
-                    ProgressView(value: Double(uploadedCount + duplicateCount + failedCount), total: Double(totalCount))
+                    ProgressView(value: Double(settledCount + failedCount), total: Double(totalCount))
                         .padding(.horizontal, 36)
                 }
 
@@ -140,14 +142,21 @@ private struct ShareUploadSheetView: View {
 
         var firstFailureReason: String?
         for (index, item) in providers.enumerated() {
-            statusText = "Uploading \(index + 1) of \(providers.count) to \(account.hostDisplayName)…"
+            statusText = "Uploading \(index + 1) of \(providers.count) to \(client.baseURL.host() ?? account.hostDisplayName)…"
             if let file = await SharedMediaLoader.load(item, index: index) {
                 defer { try? FileManager.default.removeItem(at: file.url) }
                 do {
                     switch try await MediaFileUploader.upload(fileURL: file.url, metadata: file.metadata, using: client) {
-                    case .duplicate: duplicateCount += 1
+                    case .duplicate, .inTrash: duplicateCount += 1
                     case .uploaded: uploadedCount += 1
+                    case .restored: restoredCount += 1
                     }
+                    tellApp()
+                } catch let error as QuotaExceededError {
+                    // The rest would be sent only to be refused, too.
+                    failedCount += providers.count - index
+                    firstFailureReason = error.localizedDescription
+                    break
                 } catch {
                     failedCount += 1
                     if firstFailureReason == nil {
@@ -162,18 +171,26 @@ private struct ShareUploadSheetView: View {
             }
         }
 
-        if failedCount > 0 && uploadedCount == 0 && duplicateCount == 0 {
-            errorMessage = firstFailureReason ?? "Failed to upload \(failedCount) item\(failedCount == 1 ? "" : "s")."
-            Haptics.error()
-        } else {
-            var parts: [String] = []
-            if uploadedCount > 0 { parts.append("\(uploadedCount) uploaded") }
-            if duplicateCount > 0 { parts.append("\(duplicateCount) already on server") }
-            if failedCount > 0 { parts.append("\(failedCount) failed") }
-            statusText = parts.isEmpty ? "Done." : parts.joined(separator: " • ")
+        var parts: [String] = []
+        if uploadedCount > 0 { parts.append("\(uploadedCount) uploaded") }
+        if duplicateCount > 0 { parts.append("\(duplicateCount) already on server") }
+        if restoredCount > 0 { parts.append("\(restoredCount) restored from the server’s trash") }
+        if failedCount > 0 { parts.append("\(failedCount) failed") }
+        statusText = ([parts.joined(separator: " • ")] + [firstFailureReason].compactMap { $0 }).joined(separator: "\n")
+        if failedCount == 0 {
             Haptics.success()
+        } else if settledCount > 0 {
+            Haptics.warning()
+        } else {
+            Haptics.error()
         }
         isFinished = true
+    }
+
+    /// The app reads this when it comes to the front, and reloads its timeline.
+    private func tellApp() {
+        guard uploadedCount + restoredCount > 0 else { return }
+        UserDefaults(suiteName: WidgetSnapshotStore.appGroupIdentifier)?.set(true, forKey: "lightwell.sharedUpload.v1")
     }
 
     private func collectMediaProviders() -> [SharedItem] {
@@ -181,10 +198,11 @@ private struct ShareUploadSheetView: View {
         var list: [SharedItem] = []
         for item in items {
             for provider in item.attachments ?? [] {
-                if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
-                    list.append(SharedItem(provider: provider, type: .movie))
-                } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                // First the image: a Live Photo can offer both.
+                if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                     list.append(SharedItem(provider: provider, type: .image))
+                } else if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
+                    list.append(SharedItem(provider: provider, type: .movie))
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                     list.append(SharedItem(provider: provider, type: .fileURL))
                 }
@@ -255,7 +273,9 @@ private enum SharedMediaLoader {
         guard let url = try? newFileURL(extension: ext),
               (try? FileManager.default.copyItem(at: source, to: url)) != nil
         else { return nil }
-        return describe(url, name: source.lastPathComponent, isVideo: isVideo, index: index)
+        // The server refuses names without an extension.
+        let name = source.pathExtension.isEmpty ? "\(source.lastPathComponent).\(ext)" : source.lastPathComponent
+        return describe(url, name: name, isVideo: isVideo, index: index)
     }
 
     private static func newFileURL(extension ext: String) throws -> URL {
@@ -263,8 +283,7 @@ private enum SharedMediaLoader {
     }
 
     private static func describe(_ url: URL, name: String, isVideo: Bool, index: Int) -> PickedMediaFile {
-        let values = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
-        let created = values?.creationDate ?? Date()
+        let created = MediaFileUploader.creationDate(of: url)
         return PickedMediaFile(
             url: url,
             metadata: UploadMetadata(
@@ -273,7 +292,7 @@ private enum SharedMediaLoader {
                     : name,
                 mimeType: MediaFileUploader.mimeType(forExtension: url.pathExtension, isVideo: isVideo),
                 createdAt: created,
-                modifiedAt: values?.contentModificationDate ?? created
+                modifiedAt: created
             )
         )
     }

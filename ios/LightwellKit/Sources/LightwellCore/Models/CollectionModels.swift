@@ -19,6 +19,13 @@ public struct Album: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let hasSharedLink: Bool?
     public let order: AssetOrder?
     public let albumUsers: [AlbumUser]?
+    public let isActivityEnabled: Bool?
+
+    /// Nil when the server did not say; the first user is always the owner.
+    public func role(of userID: String?) -> AlbumUserRole? {
+        guard let entry = albumUsers?.first(where: { $0.user.id == userID }) else { return nil }
+        return AlbumUserRole(rawValue: entry.role)
+    }
 
     public var dateRangeFormatted: String? {
         guard let start = ImmichDateParser.parse(startDate) else { return nil }
@@ -69,6 +76,24 @@ public struct BulkAssetActionResult: Codable, Sendable, Equatable {
     public let id: String
     public let success: Bool
     public let error: String?
+}
+
+/// Bulk endpoints answer 200 even when they refuse some or all items.
+public struct BulkOutcome: Sendable, Equatable {
+    public let succeeded: Int
+    public let alreadyThere: Int
+    public let refused: Int
+
+    public init(_ results: [BulkAssetActionResult]) {
+        succeeded = results.count(where: \.success)
+        alreadyThere = results.count { !$0.success && $0.error == "duplicate" }
+        refused = results.count - succeeded - alreadyThere
+    }
+}
+
+/// "1 item", "1,204 items".
+public func counted(_ count: Int, _ singular: String, _ plural: String? = nil) -> String {
+    "\(count.formatted()) \(count == 1 ? singular : plural ?? singular + "s")"
 }
 
 public struct BulkUpdateAssetsRequest: Codable, Sendable {
@@ -156,7 +181,9 @@ public struct UpdateAssetRequest: Codable, Sendable {
 }
 
 public struct MemoryData: Codable, Sendable, Equatable, Hashable {
+    /// For a birthday this is the year of birth.
     public let year: Int?
+    public let personName: String?
 }
 
 public struct Memory: Codable, Sendable, Equatable, Hashable, Identifiable {
@@ -164,22 +191,21 @@ public struct Memory: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let type: String
     public let memoryAt: String?
     public let data: MemoryData?
-    public let assets: [Asset]
+    public var assets: [Asset]
     public let isSaved: Bool?
 
     public var title: String {
-        if let year = data?.year {
-            let yearsAgo = max(1, Calendar.current.component(.year, from: Date()) - year)
-            return yearsAgo == 1 ? "1 Year Ago" : "\(yearsAgo) Years Ago"
+        if type == "birthday" {
+            guard let name = data?.personName, !name.isEmpty else { return "Birthday" }
+            return "\(name)’s Birthday"
         }
-        return "On This Day"
+        guard type == "on_this_day", let year = data?.year else { return "On This Day" }
+        let yearsAgo = max(1, Calendar(identifier: .gregorian).component(.year, from: Date()) - year)
+        return yearsAgo == 1 ? "1 Year Ago" : "\(yearsAgo) Years Ago"
     }
 
     public var subtitle: String? {
-        if let year = data?.year {
-            return "\(year)"
-        }
-        return nil
+        type == "on_this_day" ? data?.year.map(String.init) : nil
     }
 }
 
@@ -372,6 +398,54 @@ public struct AssetOCRBox: Codable, Sendable, Equatable, Hashable, Identifiable 
     public let y4: Double?
 }
 
+/// Where a detected piece of text sits, in fractions of the photo's size.
+private struct OCRPiece {
+    let text: String
+    let left: Double
+    let middle: Double
+    let height: Double
+
+    init?(_ box: AssetOCRBox) {
+        text = box.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        let xs: [Double] = [box.x1, box.x2, box.x3, box.x4].compactMap { $0 }
+        let ys: [Double] = [box.y1, box.y2, box.y3, box.y4].compactMap { $0 }
+        left = xs.min() ?? 0
+        if let top = ys.min(), let bottom = ys.max() {
+            middle = (top + bottom) / 2
+            height = bottom - top
+        } else {
+            middle = .infinity
+            height = 0
+        }
+    }
+
+    /// The smaller height decides, so a tall heading does not swallow the small lines beside it.
+    func isOnLine(_ line: [OCRPiece]) -> Bool {
+        let lineMiddle: Double = line.reduce(0) { $0 + $1.middle } / Double(line.count)
+        let smallest: Double = line.reduce(height) { min($0, $1.height) }
+        return abs(middle - lineMiddle) < smallest / 2
+    }
+}
+
+extension [AssetOCRBox] {
+    /// The server returns the boxes in no useful order. One line of text per line in the photo, top to bottom.
+    public var readingOrderText: String {
+        var lines: [[OCRPiece]] = []
+        for piece in compactMap(OCRPiece.init).sorted(by: { $0.middle < $1.middle }) {
+            if let line = lines.last, piece.isOnLine(line) {
+                lines[lines.count - 1].append(piece)
+            } else {
+                lines.append([piece])
+            }
+        }
+        let texts: [String] = lines.map { line in
+            line.sorted { $0.left < $1.left }.map(\.text).joined(separator: " ")
+        }
+        return texts.joined(separator: "\n")
+    }
+}
+
 public struct AuthStatus: Codable, Sendable, Equatable {
     public let pinCode: Bool
     public let password: Bool
@@ -390,10 +464,21 @@ public struct SessionUnlockRequest: Codable, Sendable {
     }
 }
 
+/// Exactly six digits.
+public struct CreatePinCodeRequest: Codable, Sendable {
+    public let pinCode: String
+    public init(pinCode: String) { self.pinCode = pinCode }
+}
+
 public struct PhotoStack: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let id: String
     public let primaryAssetId: String
     public let assets: [Asset]
+}
+
+public struct UpdateStackRequest: Codable, Sendable {
+    public let primaryAssetId: String
+    public init(primaryAssetId: String) { self.primaryAssetId = primaryAssetId }
 }
 
 public struct CreateStackRequest: Codable, Sendable {
@@ -560,8 +645,13 @@ public struct SharedLink: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let allowUpload: Bool
     public let showMetadata: Bool
     public let slug: String?
+    public let password: String?
     public let album: Album?
     public let assets: [Asset]?
+
+    public var expirationDate: Date? { ImmichDateParser.parse(expiresAt) }
+    public var isExpired: Bool { expirationDate.map { $0 <= Date() } ?? false }
+    public var hasPassword: Bool { password?.isEmpty == false }
 
     public var displayTitle: String {
         if let desc = description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
@@ -586,6 +676,8 @@ public struct CreateSharedLinkRequest: Codable, Sendable {
     public let allowDownload: Bool
     public let allowUpload: Bool
     public let showMetadata: Bool
+    public let expiresAt: String?
+    public let password: String?
 
     public init(
         type: String,
@@ -594,8 +686,12 @@ public struct CreateSharedLinkRequest: Codable, Sendable {
         description: String? = nil,
         allowDownload: Bool = true,
         allowUpload: Bool = false,
-        showMetadata: Bool = true
+        showMetadata: Bool = true,
+        expiresAt: Date? = nil,
+        password: String? = nil
     ) {
+        self.expiresAt = expiresAt.map(ImmichDateParser.iso8601String)
+        self.password = password.flatMap { $0.isEmpty ? nil : $0 }
         self.type = type
         self.assetIds = assetIds
         self.albumId = albumId
@@ -690,7 +786,7 @@ public struct ActivityStatistics: Codable, Sendable, Equatable {
 
 public struct DuplicateGroup: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let duplicateId: String
-    public let assets: [Asset]
+    public var assets: [Asset]
     public let suggestedKeepAssetIds: [String]?
 
     public var id: String { duplicateId }
@@ -704,6 +800,30 @@ public struct DuplicateGroup: Codable, Sendable, Equatable, Hashable, Identifiab
         let largest = assets.max { ($0.exifInfo?.fileSizeInByte ?? 0) < ($1.exifInfo?.fileSizeInByte ?? 0) }
         return Set([largest?.id].compactMap { $0 })
     }
+}
+
+public struct ResolveDuplicatesRequest: Codable, Sendable {
+    public struct Group: Codable, Sendable {
+        public let duplicateId: String
+        public let keepAssetIds: [String]
+        public let trashAssetIds: [String]
+    }
+
+    public let groups: [Group]
+
+    public init(duplicateID: String, keep: [String], trash: [String]) {
+        groups = [Group(duplicateId: duplicateID, keepAssetIds: keep, trashAssetIds: trash)]
+    }
+}
+
+public struct UpdatePartnerRequest: Codable, Sendable {
+    public let inTimeline: Bool
+    public init(inTimeline: Bool) { self.inTimeline = inTimeline }
+}
+
+public struct UpsertTagsRequest: Codable, Sendable {
+    public let tags: [String]
+    public init(tags: [String]) { self.tags = tags }
 }
 
 public enum PartnerDirection: String, Sendable {
@@ -730,16 +850,6 @@ public struct Partner: Codable, Sendable, Equatable, Hashable, Identifiable {
     }
 }
 
-public struct CreateTagRequest: Codable, Sendable {
-    public let name: String
-    public let color: String?
-
-    public init(name: String, color: String? = nil) {
-        self.name = name
-        self.color = color
-    }
-}
-
 public struct UpdatePersonRequest: Codable, Sendable {
     public let name: String?
     public let isFavorite: Bool?
@@ -756,8 +866,10 @@ public struct RandomSearchRequest: Codable, Sendable {
     public let size: Int
     public let type: AssetType?
     public let visibility: AssetVisibility?
+    public let withExif: Bool
 
-    public init(size: Int = 12, type: AssetType? = .image, visibility: AssetVisibility? = .timeline) {
+    public init(size: Int = 12, type: AssetType? = .image, visibility: AssetVisibility? = .timeline, withExif: Bool = true) {
+        self.withExif = withExif
         self.size = size
         self.type = type
         self.visibility = visibility

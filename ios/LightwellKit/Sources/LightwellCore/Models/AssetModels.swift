@@ -216,6 +216,7 @@ public struct ExifInfo: Codable, Sendable, Equatable, Hashable {
     public let country: String?
     public let description: String?
     public let rating: Int?
+    public let projectionType: String?
 
     public var cameraSummary: String? {
         let parts = [make, model].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -278,6 +279,9 @@ public struct Tag: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let name: String
     public let value: String
     public let color: String?
+
+    /// The full path of a nested tag: "Trips/2024" and "Work/2024" are both named "2024".
+    public var displayName: String { value.isEmpty ? name : value.replacingOccurrences(of: "/", with: " / ") }
 }
 
 public struct Person: Codable, Sendable, Equatable, Hashable, Identifiable {
@@ -287,6 +291,8 @@ public struct Person: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let thumbnailPath: String?
     public let isHidden: Bool?
     public let isFavorite: Bool?
+    /// Changes when another face picture is chosen.
+    public let updatedAt: String?
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -296,6 +302,7 @@ public struct Person: Codable, Sendable, Equatable, Hashable, Identifiable {
         thumbnailPath = try c.decodeIfPresent(String.self, forKey: .thumbnailPath)
         isHidden = try c.decodeIfPresent(Bool.self, forKey: .isHidden)
         isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite)
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
     }
 
     public var displayName: String {
@@ -338,6 +345,13 @@ public struct Asset: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let isEdited: Bool?
 
     public var isVideo: Bool { type == .video }
+
+    /// The server refuses to edit these.
+    public var isEditable: Bool {
+        let name = originalFileName.lowercased()
+        return !isVideo && !isLivePhoto && !name.hasSuffix(".gif") && !name.hasSuffix(".svg")
+            && exifInfo?.projectionType != "EQUIRECTANGULAR"
+    }
     public var isLivePhoto: Bool { livePhotoVideoId != nil }
 
     /// Wall-clock time where the photo was taken, encoded as UTC (see `Date.wallClockFormatted`).

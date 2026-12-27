@@ -44,20 +44,21 @@ public struct TimeBucketSummary: Codable, Sendable, Equatable, Hashable, Identif
 /// Columnar (Struct-of-Arrays) payload returned by `GET /api/timeline/bucket`.
 /// Keeping data columnar avoids inflating tens of thousands of full `Asset` objects.
 public struct TimeBucketPayload: Codable, Sendable, Equatable {
-    public let id: [String]
-    public let fileCreatedAt: [String]
-    public let isFavorite: [Bool]
-    public let isImage: [Bool]
-    public let isTrashed: [Bool]
-    public let duration: [AssetDuration?]
-    public let thumbhash: [String?]
-    public let ratio: [Double]
-    public let livePhotoVideoId: [String?]
-    public let city: [String?]?
-    public let country: [String?]?
-    public let stack: [[String]?]?
-    public let visibility: [AssetVisibility]?
-    public let localOffsetHours: [Double]?
+    public private(set) var id: [String]
+    public private(set) var fileCreatedAt: [String]
+    public private(set) var isFavorite: [Bool]
+    public private(set) var isImage: [Bool]
+    public private(set) var isTrashed: [Bool]
+    public private(set) var duration: [AssetDuration?]
+    public private(set) var thumbhash: [String?]
+    public private(set) var ratio: [Double]
+    public private(set) var livePhotoVideoId: [String?]
+    public private(set) var city: [String?]?
+    public private(set) var country: [String?]?
+    public private(set) var stack: [[String]?]?
+    public private(set) var visibility: [AssetVisibility]?
+    public private(set) var localOffsetHours: [Double]?
+    public private(set) var ownerId: [String]?
 
     public var count: Int { id.count }
 
@@ -75,8 +76,10 @@ public struct TimeBucketPayload: Codable, Sendable, Equatable {
         country: [String?]? = nil,
         stack: [[String]?]? = nil,
         visibility: [AssetVisibility]? = nil,
-        localOffsetHours: [Double]? = nil
+        localOffsetHours: [Double]? = nil,
+        ownerId: [String]? = nil
     ) {
+        self.ownerId = ownerId
         self.id = id
         self.fileCreatedAt = fileCreatedAt
         self.isFavorite = isFavorite
@@ -114,8 +117,10 @@ public struct TimeBucketPayload: Codable, Sendable, Equatable {
             city: city?[safe: index] ?? nil,
             country: country?[safe: index] ?? nil,
             stackCount: stackCount,
+            stackID: stackCount > 1 ? stackList?.first : nil,
             visibility: visibility?[safe: index] ?? .timeline,
-            localOffsetHours: localOffsetHours?[safe: index] ?? 0
+            localOffsetHours: localOffsetHours?[safe: index] ?? 0,
+            ownerID: ownerId?[safe: index]
         )
     }
 
@@ -124,48 +129,36 @@ public struct TimeBucketPayload: Codable, Sendable, Equatable {
         let keep = id.indices.filter { !ids.contains(id[$0]) }
         guard keep.count != id.count else { return self }
         func pick<T>(_ values: [T]) -> [T] { keep.compactMap { values[safe: $0] } }
-        return TimeBucketPayload(
-            id: pick(id),
-            fileCreatedAt: pick(fileCreatedAt),
-            isFavorite: pick(isFavorite),
-            isImage: pick(isImage),
-            isTrashed: pick(isTrashed),
-            duration: pick(duration),
-            thumbhash: pick(thumbhash),
-            ratio: pick(ratio),
-            livePhotoVideoId: pick(livePhotoVideoId),
-            city: city.map(pick),
-            country: country.map(pick),
-            stack: stack.map(pick),
-            visibility: visibility.map(pick),
-            localOffsetHours: localOffsetHours.map(pick)
-        )
+        var copy = self
+        copy.id = pick(id)
+        copy.fileCreatedAt = pick(fileCreatedAt)
+        copy.isFavorite = pick(isFavorite)
+        copy.isImage = pick(isImage)
+        copy.isTrashed = pick(isTrashed)
+        copy.duration = pick(duration)
+        copy.thumbhash = pick(thumbhash)
+        copy.ratio = pick(ratio)
+        copy.livePhotoVideoId = pick(livePhotoVideoId)
+        copy.city = city.map(pick)
+        copy.country = country.map(pick)
+        copy.stack = stack.map(pick)
+        copy.visibility = visibility.map(pick)
+        copy.localOffsetHours = localOffsetHours.map(pick)
+        copy.ownerId = ownerId.map(pick)
+        return copy
     }
 
     /// Returns a copy with updated favorite status for matching IDs (for optimistic UI updates).
     public func updatingFavorite(_ isFav: Bool, for ids: Set<String>) -> TimeBucketPayload {
-        var nextFavs = isFavorite
-        for (idx, assetID) in id.enumerated() where ids.contains(assetID) {
-            if idx < nextFavs.count {
-                nextFavs[idx] = isFav
-            }
+        updatingFavorites(Dictionary(ids.map { ($0, isFav) }, uniquingKeysWith: { $1 }))
+    }
+
+    public func updatingFavorites(_ states: [String: Bool]) -> TimeBucketPayload {
+        var copy = self
+        for (index, assetID) in id.enumerated() where index < isFavorite.count {
+            if let state = states[assetID] { copy.isFavorite[index] = state }
         }
-        return TimeBucketPayload(
-            id: id,
-            fileCreatedAt: fileCreatedAt,
-            isFavorite: nextFavs,
-            isImage: isImage,
-            isTrashed: isTrashed,
-            duration: duration,
-            thumbhash: thumbhash,
-            ratio: ratio,
-            livePhotoVideoId: livePhotoVideoId,
-            city: city,
-            country: country,
-            stack: stack,
-            visibility: visibility,
-            localOffsetHours: localOffsetHours
-        )
+        return copy
     }
 }
 
@@ -175,16 +168,20 @@ public struct TimelineItem: Sendable, Equatable, Hashable, Identifiable {
     public let fileCreatedAt: String
     public var isFavorite: Bool
     public let isVideo: Bool
-    public let isTrashed: Bool
+    public var isTrashed: Bool
     public let duration: AssetDuration?
-    public let thumbhash: String?
+    /// Changes with every edit, so it also tells image versions apart.
+    public var thumbhash: String?
     public let aspectRatio: Double
     public let livePhotoVideoId: String?
     public let city: String?
     public let country: String?
-    public let stackCount: Int
+    public var stackCount: Int
+    public var stackID: String?
     public var visibility: AssetVisibility
     public let localOffsetHours: Double
+    /// Unknown for map markers until their details are loaded.
+    public var ownerID: String?
 
     public var isLivePhoto: Bool { livePhotoVideoId != nil }
 
@@ -206,9 +203,13 @@ public struct TimelineItem: Sendable, Equatable, Hashable, Identifiable {
         city: String? = nil,
         country: String? = nil,
         stackCount: Int = 0,
+        stackID: String? = nil,
         visibility: AssetVisibility = .timeline,
-        localOffsetHours: Double = 0
+        localOffsetHours: Double = 0,
+        ownerID: String? = nil
     ) {
+        self.stackID = stackID
+        self.ownerID = ownerID
         self.id = id
         self.fileCreatedAt = fileCreatedAt
         self.isFavorite = isFavorite
@@ -240,6 +241,8 @@ public struct TimelineItem: Sendable, Equatable, Hashable, Identifiable {
         self.stackCount = asset.stack?.assetCount ?? 0
         self.visibility = asset.effectiveVisibility
         self.localOffsetHours = 0
+        self.stackID = asset.stack?.id
+        self.ownerID = asset.ownerId
     }
 }
 
@@ -247,7 +250,7 @@ public struct TimelineItem: Sendable, Equatable, Hashable, Identifiable {
 public enum TimelineFilter: Sendable, Equatable, Hashable {
     case timeline
     case timelineWithPartners
-    case album(id: String)
+    case album(id: String, order: AssetOrder = .desc)
     case favorites
     case person(id: String)
     case archive
@@ -262,7 +265,7 @@ public enum TimelineFilter: Sendable, Equatable, Hashable {
         switch self {
         case .timeline: return "timeline"
         case .timelineWithPartners: return "timeline:partners"
-        case .album(let id): return "album:\(id)"
+        case .album(let id, let order): return order == .asc ? "album:\(id):asc" : "album:\(id)"
         case .favorites: return "favorites"
         case .person(let id): return "person:\(id)"
         case .archive: return "archive"
@@ -287,21 +290,22 @@ public enum TimelineFilter: Sendable, Equatable, Hashable {
                 URLQueryItem(name: "withPartners", value: "true"),
                 URLQueryItem(name: "order", value: "desc"),
             ]
-        case .album(let id):
+        case .album(let id, let order):
             return [
                 URLQueryItem(name: "albumId", value: id),
-                URLQueryItem(name: "order", value: "desc"),
+                URLQueryItem(name: "order", value: order.rawValue),
             ]
+        // Without a visibility the server returns timeline and archive, like Immich's own favorites and tags.
         case .favorites:
             return [
                 URLQueryItem(name: "isFavorite", value: "true"),
-                URLQueryItem(name: "visibility", value: "timeline"),
                 URLQueryItem(name: "order", value: "desc"),
             ]
         case .person(let id):
             return [
                 URLQueryItem(name: "personId", value: id),
                 URLQueryItem(name: "visibility", value: "timeline"),
+                URLQueryItem(name: "withPartners", value: "true"),
                 URLQueryItem(name: "order", value: "desc"),
             ]
         case .archive:
@@ -322,7 +326,6 @@ public enum TimelineFilter: Sendable, Equatable, Hashable {
         case .tag(let id):
             return [
                 URLQueryItem(name: "tagId", value: id),
-                URLQueryItem(name: "visibility", value: "timeline"),
                 URLQueryItem(name: "order", value: "desc"),
             ]
         }

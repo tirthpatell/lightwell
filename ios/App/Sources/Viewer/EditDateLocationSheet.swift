@@ -3,14 +3,29 @@ import LightwellCore
 import MapKit
 import SwiftUI
 
+/// What the user has just entered. The server's answer still has the old date and place name: background jobs
+/// update them some seconds later.
+struct EnteredMetadata {
+    struct Place { var name: String? }
+
+    let id = UUID()
+    var date: Date?
+    var place: Place?
+}
+
+extension EnteredMetadata? {
+    func placeName(or saved: String?) -> String? {
+        if let place = self?.place { place.name } else { saved }
+    }
+}
+
 /// Edit capture date/time and GPS coordinates for an Immich asset (`PUT /api/assets/{id}`).
 struct EditDateLocationSheet: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
 
-    let item: TimelineItem
-    let asset: Asset?
-    let onSaved: (Asset) -> Void
+    let asset: Asset
+    let onSaved: (Asset, EnteredMetadata) -> Void
 
     /// Wall-clock time encoded as UTC, like everywhere else; the picker runs in GMT to match.
     @State private var date: Date
@@ -19,22 +34,22 @@ struct EditDateLocationSheet: View {
     @State private var updateLocation = false
     @State private var placeQuery = ""
     @State private var searchResults: [MKMapItem] = []
+    @State private var searchMessage: String?
+    @State private var isSearching = false
     @State private var selectedCoordinate: CLLocationCoordinate2D?
     @State private var selectedPlaceName: String?
+    @State private var hasPickedPlace = false
     @State private var isSaving = false
 
-    init(item: TimelineItem, asset: Asset?, onSaved: @escaping (Asset) -> Void) {
-        self.item = item
+    init(asset: Asset, entered: EnteredMetadata?, onSaved: @escaping (Asset, EnteredMetadata) -> Void) {
         self.asset = asset
         self.onSaved = onSaved
-        let initialDate = asset?.captureDate ?? item.captureDate ?? Date()
+        let initialDate = entered?.date ?? asset.captureDate ?? Date()
         _initialDate = State(initialValue: initialDate)
         _date = State(initialValue: initialDate)
-        if let lat = asset?.exifInfo?.latitude, let lon = asset?.exifInfo?.longitude,
-           asset?.exifInfo?.hasCoordinates == true
-        {
+        if let exif = asset.exifInfo, exif.hasCoordinates, let lat = exif.latitude, let lon = exif.longitude {
             _selectedCoordinate = State(initialValue: CLLocationCoordinate2D(latitude: lat, longitude: lon))
-            _selectedPlaceName = State(initialValue: asset?.exifInfo?.locationSummary)
+            _selectedPlaceName = State(initialValue: entered.placeName(or: exif.locationSummary))
         }
     }
 
@@ -57,7 +72,16 @@ struct EditDateLocationSheet: View {
                                 .submitLabel(.search)
                                 .onSubmit { Task { await searchPlace() } }
                             Button("Find") { Task { await searchPlace() } }
-                                .disabled(placeQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .disabled(
+                                    isSearching || placeQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                )
+                        }
+
+                        if isSearching {
+                            ProgressView()
+                        } else if let searchMessage {
+                            Text(searchMessage)
+                                .foregroundStyle(.secondary)
                         }
 
                         if !searchResults.isEmpty {
@@ -66,6 +90,7 @@ struct EditDateLocationSheet: View {
                                     Haptics.selection()
                                     selectedCoordinate = mapItem.location.coordinate
                                     selectedPlaceName = mapItem.name
+                                    hasPickedPlace = true
                                     searchResults = []
                                     placeQuery = mapItem.name ?? ""
                                 } label: {
@@ -112,21 +137,31 @@ struct EditDateLocationSheet: View {
                         Task { await save() }
                     }
                     .fontWeight(.semibold)
-                    .disabled(isSaving || (!changesDate && (!updateLocation || selectedCoordinate == nil)))
+                    .disabled(isSaving || (!changesDate && !changesPlace))
                 }
             }
         }
     }
 
     private var changesDate: Bool { updateDate && date != initialDate }
+    private var changesPlace: Bool { updateLocation && hasPickedPlace && selectedCoordinate != nil }
 
     private func searchPlace() async {
         let trimmed = placeQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !isSearching else { return }
+        isSearching = true
+        defer { isSearching = false }
+        searchResults = []
+        searchMessage = nil
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = trimmed
-        if let response = try? await MKLocalSearch(request: request).start() {
-            searchResults = response.mapItems
+        do {
+            searchResults = try await MKLocalSearch(request: request).start().mapItems
+            if searchResults.isEmpty { searchMessage = "No places found." }
+        } catch {
+            searchMessage = (error as? MKError)?.code == .placemarkNotFound
+                ? "No places found."
+                : "The search failed: \(error.localizedDescription)"
         }
     }
 
@@ -134,22 +169,21 @@ struct EditDateLocationSheet: View {
         guard let client = appState.activeClient else { return }
         isSaving = true
         defer { isSaving = false }
-        var details = asset
-        if details == nil, changesDate { details = try? await client.fetchAsset(id: item.id) }
-        let timeZoneOffset = details?.captureTimeZoneOffset ?? item.localOffsetHours * 3600
         let payload = UpdateAssetRequest(
             dateTimeOriginal: changesDate
-                ? ImmichDateParser.iso8601String(wallClock: date, offset: timeZoneOffset)
+                ? ImmichDateParser.iso8601String(wallClock: date, offset: asset.captureTimeZoneOffset)
                 : nil,
-            latitude: updateLocation ? selectedCoordinate?.latitude : nil,
-            longitude: updateLocation ? selectedCoordinate?.longitude : nil
+            latitude: changesPlace ? selectedCoordinate?.latitude : nil,
+            longitude: changesPlace ? selectedCoordinate?.longitude : nil
         )
         do {
-            let updated = try await client.updateAsset(id: item.id, update: payload)
+            let updated = try await client.updateAsset(id: asset.id, update: payload)
             Haptics.success()
-            onSaved(updated)
-            appState.notifyLibraryChanged()
-            appState.showToast("Metadata updated", icon: "checkmark.circle.fill")
+            onSaved(updated, EnteredMetadata(
+                date: changesDate ? date : nil,
+                place: changesPlace ? EnteredMetadata.Place(name: selectedPlaceName) : nil
+            ))
+            appState.showToast(changesPlace ? (changesDate ? "Date and location saved" : "Location saved") : "Date saved", icon: "checkmark.circle.fill")
             dismiss()
         } catch {
             Haptics.error()

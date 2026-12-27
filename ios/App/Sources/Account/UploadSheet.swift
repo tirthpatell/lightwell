@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 struct UploadSheet: View {
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
 
     @State private var pickerItems: [PhotosPickerItem] = []
 
@@ -19,6 +20,8 @@ struct UploadSheet: View {
                         selection: $pickerItems,
                         maxSelectionCount: 50,
                         matching: .any(of: [.images, .videos]),
+                        // A converted copy would not be recognized as the same photo.
+                        preferredItemEncoding: .current,
                         photoLibrary: .shared()
                     ) {
                         HStack(spacing: 14) {
@@ -29,7 +32,7 @@ struct UploadSheet: View {
                                 Text("Choose Photos & Videos")
                                     .font(.headline)
                                     .foregroundStyle(.primary)
-                                Text("Duplicates are skipped automatically via SHA-1 checksum.")
+                                Text("Photos already on the server are not sent again; those in its trash are restored.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -37,12 +40,26 @@ struct UploadSheet: View {
                         }
                         .padding(.vertical, 6)
                     }
-                    .disabled(appState.uploadService.isUploading)
+                    .disabled(uploads.isUploading)
+
+                    if libraryAccess == .notDetermined {
+                        Button("Allow Photo Library Access") {
+                            Task { await appState.backupService.requestLibraryAccess() }
+                        }
+                    } else if libraryAccess != .authorized {
+                        Button("Open Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                        }
+                    }
+                } footer: {
+                    if libraryAccess != .authorized {
+                        Text("Without full access to your photo library, Live Photos are uploaded without their motion, favorites lose their mark, and pictures without a date inside may appear under today.")
+                    }
                 }
 
-                if !appState.uploadService.items.isEmpty {
+                if !uploads.items.isEmpty {
                     Section {
-                        ForEach(appState.uploadService.items) { item in
+                        ForEach(uploads.items) { item in
                             HStack(spacing: 12) {
                                 statusIcon(for: item.state)
                                 VStack(alignment: .leading, spacing: 2) {
@@ -60,11 +77,13 @@ struct UploadSheet: View {
                         HStack {
                             Text("Upload Queue")
                             Spacer()
-                            if !appState.uploadService.isUploading {
-                                Button("Clear") {
-                                    appState.uploadService.clearFinished()
+                            if !uploads.isUploading {
+                                if uploads.failedCount > 0 {
+                                    Button("Retry Failed") { retryFailed() }
+                                        .font(.caption)
                                 }
-                                .font(.caption)
+                                Button("Clear") { uploads.clearFinished() }
+                                    .font(.caption)
                             }
                         }
                     }
@@ -79,18 +98,29 @@ struct UploadSheet: View {
             }
             .onChange(of: pickerItems) { _, newItems in
                 guard !newItems.isEmpty else { return }
-                Task { await handleSelectedItems(newItems) }
+                upload(newItems)
+            }
+            // iOS suspends the app when the screen locks, which would stop the uploads.
+            .onChange(of: uploads.isUploading, initial: true) { _, isRunning in
+                UIApplication.shared.isIdleTimerDisabled = isRunning
+            }
+            .onDisappear {
+                UIApplication.shared.isIdleTimerDisabled = false
             }
         }
     }
 
+    private var uploads: PhotoUploadService { appState.uploadService }
+
+    private var libraryAccess: PHAuthorizationStatus { appState.backupService.authorizationStatus }
+
     @ViewBuilder
     private func statusIcon(for state: UploadQueueItem.State) -> some View {
         switch state {
-        case .preparing, .uploading:
+        case .waiting, .uploading:
             ProgressView()
                 .controlSize(.small)
-        case .uploaded:
+        case .uploaded, .restored:
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(.green)
         case .duplicate:
@@ -103,27 +133,36 @@ struct UploadSheet: View {
     }
 
     private func statusSubtitle(for item: UploadQueueItem) -> String {
-        let size = ByteCountFormatter.string(fromByteCount: item.byteCount, countStyle: .file)
+        let size = item.byteCount == 0
+            ? ""
+            : " • " + ByteCountFormatter.string(fromByteCount: item.byteCount, countStyle: .file)
         switch item.state {
-        case .preparing: return "Waiting…"
-        case .uploading: return "Uploading • \(size)"
-        case .uploaded: return "Uploaded • \(size)"
-        case .duplicate: return "Already on server • \(size)"
+        case .waiting: return "Waiting…"
+        case .uploading: return "Uploading" + size
+        case .uploaded: return "Uploaded" + size
+        case .duplicate: return "Already on server" + size
+        case .restored: return "Restored from the server’s trash"
         case .failed(let message): return "Failed: \(message)"
         }
     }
 
-    private func handleSelectedItems(_ items: [PhotosPickerItem]) async {
-        guard let client = appState.activeClient else { return }
+    private func upload(_ picked: [PhotosPickerItem]) {
         pickerItems = []
-        let loaders = items.map { item in
-            { @Sendable () async throws -> PickedMediaFile in try await PickedFile.load(item) }
+        guard let accountID = appState.activeAccount?.id, let client = appState.activeClient else { return }
+        // Asking for the item without permission would bring up the system's question.
+        let canReadLibrary = appState.backupService.hasLibraryAccess
+        let sources = picked.map { item -> UploadSource in
+            if canReadLibrary, let id = item.itemIdentifier, let source = UploadSource.library(ifAvailable: id) {
+                return source
+            }
+            return .file { try await PickedFile.load(item) }
         }
-        let uploaded = await appState.uploadService.upload(loaders, using: client)
-        if uploaded > 0 {
-            appState.notifyLibraryChanged()
-            appState.showToast("Uploaded \(uploaded) item\(uploaded == 1 ? "" : "s")")
-        }
+        Task { appState.uploadsFinished(await uploads.upload(sources, account: accountID, using: client)) }
+    }
+
+    private func retryFailed() {
+        guard let accountID = appState.activeAccount?.id, let client = appState.activeClient else { return }
+        Task { appState.uploadsFinished(await uploads.retryFailed(account: accountID, using: client)) }
     }
 }
 
@@ -135,8 +174,9 @@ struct PickedFile: Transferable {
     let url: URL
 
     static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(importedContentType: .movie) { try PickedFile(copying: $0.file) }
+        // First the image: a Live Photo offers both.
         FileRepresentation(importedContentType: .image) { try PickedFile(copying: $0.file) }
+        FileRepresentation(importedContentType: .movie) { try PickedFile(copying: $0.file) }
     }
 
     /// The system deletes its file as soon as the import closure returns.
@@ -150,23 +190,15 @@ struct PickedFile: Transferable {
         guard let file = try await item.loadTransferable(type: PickedFile.self) else {
             throw CocoaError(.fileReadUnknown)
         }
-        // Known when the user has given access to the library; the server prefers the date inside the file anyway.
-        let asset = item.itemIdentifier.flatMap {
-            PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined
-                ? nil
-                : PHAsset.fetchAssets(withLocalIdentifiers: [$0], options: nil).firstObject
-        }
-        let created = asset?.creationDate
-            ?? (try? file.url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
-            ?? Date()
-        let isVideo = item.supportedContentTypes.contains { $0.conforms(to: .movie) }
+        let isVideo = !item.supportedContentTypes.contains { $0.conforms(to: .image) }
+        let created = MediaFileUploader.creationDate(of: file.url)
         return PickedMediaFile(
             url: file.url,
             metadata: UploadMetadata(
                 filename: String(file.url.lastPathComponent.dropFirst(37)),
                 mimeType: MediaFileUploader.mimeType(forExtension: file.url.pathExtension, isVideo: isVideo),
                 createdAt: created,
-                modifiedAt: asset?.modificationDate ?? created
+                modifiedAt: created
             )
         )
     }

@@ -86,22 +86,7 @@ struct CollectionsView: View {
             .padding(.horizontal, 16)
 
             if appState.albums.isEmpty {
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("No Albums Yet")
-                            .font(.subheadline.weight(.semibold))
-                        Text("Create an album to organize your favorite moments.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Create") { showCreateAlbum = true }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
-                .padding(16)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .padding(.horizontal, 16)
+                ListPlaceholder(list: .albums) { noAlbums }
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 14) {
@@ -118,6 +103,25 @@ struct CollectionsView: View {
                 }
             }
         }
+    }
+
+    private var noAlbums: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("No Albums Yet")
+                    .font(.subheadline.weight(.semibold))
+                Text("Create an album to organize your favorite moments.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Create") { showCreateAlbum = true }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.horizontal, 16)
     }
 
     private var peopleSection: some View {
@@ -144,7 +148,8 @@ struct CollectionsView: View {
                                     resourceID: person.id,
                                     variant: .personThumbnail,
                                     thumbhash: nil,
-                                    maxPixelSize: 200
+                                    maxPixelSize: 200,
+                                    version: person.updatedAt
                                 )
                                 .frame(width: 72, height: 72)
                                 .clipShape(Circle())
@@ -184,7 +189,7 @@ struct CollectionsView: View {
                             Text(
                                 appState.mapMarkers.isEmpty
                                     ? "Explore photos by location"
-                                    : "\(appState.mapMarkers.count) geotagged photos"
+                                    : counted(appState.mapMarkers.count, "geotagged photo")
                             )
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -231,7 +236,7 @@ struct CollectionsView: View {
                     title: "Videos",
                     icon: "video.fill",
                     iconColor: .indigo,
-                    badge: appState.statistics.videos > 0 ? "\(appState.statistics.videos)" : nil
+                    badge: appState.videosCount > 0 ? "\(appState.videosCount)" : nil
                 ) {
                     VideosScreen()
                 }
@@ -308,21 +313,23 @@ struct CollectionsView: View {
                     LockedFolderScreen()
                 }
 
-                Divider().padding(.leading, 54)
+                if appState.isTrashEnabled || appState.trashCount > 0 {
+                    Divider().padding(.leading, 54)
 
-                utilityRow(
-                    title: "Trash",
-                    icon: "trash.fill",
-                    iconColor: .red,
-                    badge: appState.trashCount > 0 ? "\(appState.trashCount)" : nil
-                ) {
-                    TimelineScreen(
+                    utilityRow(
                         title: "Trash",
-                        filter: .trash,
-                        emptyIcon: "trash",
-                        emptyTitle: "Trash is Empty",
-                        emptyMessage: "Deleted photos stay in Trash before permanent removal."
-                    )
+                        icon: "trash.fill",
+                        iconColor: .red,
+                        badge: appState.trashCount > 0 ? "\(appState.trashCount)" : nil
+                    ) {
+                        TimelineScreen(
+                            title: "Trash",
+                            filter: .trash,
+                            emptyIcon: "trash",
+                            emptyTitle: "Trash is Empty",
+                            emptyMessage: "Deleted photos stay in Trash before permanent removal."
+                        )
+                    }
                 }
             }
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))

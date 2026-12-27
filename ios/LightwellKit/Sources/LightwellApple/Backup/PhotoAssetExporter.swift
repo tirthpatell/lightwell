@@ -12,15 +12,31 @@ struct BackupCandidate: Sendable {
     let modifiedAt: Date
     let isFavorite: Bool
     let isLivePhoto: Bool
+    /// Edited, or something Photos treats alike, such as slow motion.
+    let hasAdjustments: Bool
+
+    init(_ asset: PHAsset) {
+        localIdentifier = asset.localIdentifier
+        createdAt = asset.creationDate ?? asset.modificationDate ?? Date()
+        modifiedAt = asset.modificationDate ?? createdAt
+        isFavorite = asset.isFavorite
+        isLivePhoto = asset.mediaSubtypes.contains(.photoLive)
+        hasAdjustments = asset.hasAdjustments
+    }
 }
 
-/// Reads originals out of PhotoKit. Deliberately not tied to any actor: Photos calls the data handlers on its
+/// Reads files out of PhotoKit. Deliberately not tied to any actor: Photos calls the data handlers on its
 /// own queue, and a closure that inherits `@MainActor` traps there (the crash in 1.0.1's backup).
 enum PhotoAssetExporter {
     struct Parts: @unchecked Sendable {
+        /// What Photos shows: the edited version if there is one.
         let primary: PHAssetResource
+        let isEdited: Bool
+        /// The untouched file of an edited item.
+        let original: PHAssetResource?
         let motion: PHAssetResource?
         let duration: TimeInterval?
+        let filename: String
     }
 
     static func candidates(albumIdentifiers: [String], includeVideos: Bool) -> [BackupCandidate] {
@@ -34,14 +50,7 @@ enum PhotoAssetExporter {
         func collect(_ assets: PHFetchResult<PHAsset>) {
             assets.enumerateObjects { asset, _, _ in
                 guard seen.insert(asset.localIdentifier).inserted else { return }
-                let created = asset.creationDate ?? asset.modificationDate ?? Date()
-                result.append(BackupCandidate(
-                    localIdentifier: asset.localIdentifier,
-                    createdAt: created,
-                    modifiedAt: asset.modificationDate ?? created,
-                    isFavorite: asset.isFavorite,
-                    isLivePhoto: asset.mediaSubtypes.contains(.photoLive)
-                ))
+                result.append(BackupCandidate(asset))
             }
         }
 
@@ -56,13 +65,19 @@ enum PhotoAssetExporter {
         return result
     }
 
-    static func albums() -> [LocalPhotoAlbum] {
+    /// Nil when the item is gone or Lightwell may not see it.
+    static func candidate(for localIdentifier: String) -> BackupCandidate? {
+        PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject.map(BackupCandidate.init)
+    }
+
+    /// Selected ones are listed even when they are empty, so that they can be deselected.
+    static func albums(selected: [String]) -> [LocalPhotoAlbum] {
         var result: [LocalPhotoAlbum] = []
         func collect(_ type: PHAssetCollectionType, _ subtype: PHAssetCollectionSubtype, keepEmpty: Bool) {
             PHAssetCollection.fetchAssetCollections(with: type, subtype: subtype, options: nil)
                 .enumerateObjects { collection, _, _ in
                     let count = PHAsset.fetchAssets(in: collection, options: nil).count
-                    guard count > 0 || keepEmpty else { return }
+                    guard count > 0 || keepEmpty || selected.contains(collection.localIdentifier) else { return }
                     result.append(LocalPhotoAlbum(
                         id: collection.localIdentifier,
                         title: collection.localizedTitle ?? "Album",
@@ -77,7 +92,17 @@ enum PhotoAssetExporter {
         return result
     }
 
-    static func parts(of localIdentifier: String) throws -> Parts {
+    /// Deleted albums, and those of another device: their identifiers are not the same everywhere.
+    static func missingAlbums(among identifiers: [String]) -> [String] {
+        guard !identifiers.isEmpty else { return [] }
+        var found = Set<String>()
+        PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: identifiers, options: nil)
+            .enumerateObjects { collection, _, _ in found.insert(collection.localIdentifier) }
+        return identifiers.filter { !found.contains($0) }
+    }
+
+    /// Asynchronous only to stay off the main thread.
+    static func parts(of localIdentifier: String) async throws -> Parts {
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject else {
             throw ImmichError.notFound
         }
@@ -86,31 +111,55 @@ enum PhotoAssetExporter {
             types.lazy.compactMap { type in resources.first { $0.type == type } }.first
         }
         let isVideo = asset.mediaType == .video
-        guard let primary = isVideo ? first(.video, .fullSizeVideo) : first(.photo, .fullSizePhoto) else {
-            throw ImmichError.notFound
-        }
+        let edited = isVideo ? first(.fullSizeVideo) : first(.fullSizePhoto)
+        let original = isVideo ? first(.video) : first(.photo)
+        guard let primary = edited ?? original else { throw ImmichError.notFound }
         return Parts(
             primary: primary,
-            motion: asset.mediaSubtypes.contains(.photoLive) ? first(.pairedVideo, .fullSizePairedVideo) : nil,
-            duration: isVideo ? asset.duration : nil
+            isEdited: edited != nil,
+            original: edited == nil ? nil : original,
+            motion: asset.mediaSubtypes.contains(.photoLive) ? first(.fullSizePairedVideo, .pairedVideo) : nil,
+            duration: isVideo ? asset.duration : nil,
+            filename: filename(
+                of: primary,
+                namedAfter: (original ?? first(.photo, .video) ?? primary).originalFilename
+            )
         )
     }
 
-    static func metadata(for resource: PHAssetResource, candidate: BackupCandidate) -> UploadMetadata {
+    static func metadata(for resource: PHAssetResource, filename: String, item: BackupCandidate) -> UploadMetadata {
         UploadMetadata(
-            filename: resource.originalFilename,
+            filename: filename,
             mimeType: UTType(resource.uniformTypeIdentifier)?.preferredMIMEType ?? "application/octet-stream",
-            createdAt: candidate.createdAt,
-            modifiedAt: candidate.modifiedAt,
-            isFavorite: candidate.isFavorite
+            createdAt: item.createdAt,
+            modifiedAt: item.modifiedAt,
+            isFavorite: item.isFavorite
         )
+    }
+
+    /// Edited files are all called "FullSizeRender", so they take the original's name. Some apps save files without
+    /// an extension, which the server refuses.
+    static func filename(of resource: PHAssetResource, namedAfter name: String) -> String {
+        let own = resource.originalFilename
+        let isOwnName = own == name
+        if isOwnName, knownExtension(of: own) != nil { return own }
+        let type = UTType(resource.uniformTypeIdentifier)
+        let fallback = type?.isDynamic == false ? type?.preferredFilenameExtension : nil
+        guard let ext = knownExtension(of: own) ?? fallback else { return isOwnName ? own : name }
+        let base = knownExtension(of: name) == nil ? name : (name as NSString).deletingPathExtension
+        return "\(base.isEmpty ? "Item" : base).\(ext)"
+    }
+
+    private static func knownExtension(of name: String) -> String? {
+        let ext = (name as NSString).pathExtension
+        return !ext.isEmpty && UTType(filenameExtension: ext)?.isDynamic == false ? ext : nil
     }
 
     static func sha1Hex(of resource: PHAssetResource, allowsNetwork: Bool) async throws -> String {
         try await read(resource, allowsNetwork: allowsNetwork) { _ in }
     }
 
-    /// Streams the original into `writer` and returns its SHA-1.
+    /// Streams the file into `writer` and returns its SHA-1.
     static func write(_ resource: PHAssetResource, to writer: UploadBodyWriter) async throws -> String {
         // Photos delivers chunks one at a time, and the caller touches the writer again only after this returns.
         nonisolated(unsafe) let writer = writer

@@ -12,6 +12,8 @@ struct AccountSettingsSheet: View {
     @State private var hapticsEnabled = Haptics.isEnabled
     @State private var showLocalURLEditor = false
     @State private var localURLDraft = ""
+    /// Partner switches on their way to the server.
+    @State private var pendingPartners: [String: Bool] = [:]
 
     var body: some View {
         NavigationStack {
@@ -22,6 +24,10 @@ struct AccountSettingsSheet: View {
                 }
 
                 uploadSection
+
+                if !appState.partners.isEmpty {
+                    partnersSection
+                }
 
                 preferencesSection
 
@@ -124,7 +130,7 @@ struct AccountSettingsSheet: View {
                         var updated = account
                         updated.autoSwitchLocalURL = next
                         appState.accountStore.updateAccount(updated)
-                        Task { await appState.refreshActiveAccountMetadata() }
+                        reloadFromNewAddress()
                     }
                 ))
 
@@ -136,8 +142,7 @@ struct AccountSettingsSheet: View {
                             var updated = account
                             updated.preferLocalURL = next
                             appState.accountStore.updateAccount(updated)
-                            appState.timelineReloadToken = UUID()
-                            Task { await appState.refreshActiveAccountMetadata() }
+                            reloadFromNewAddress()
                         }
                     ))
                 }
@@ -170,7 +175,7 @@ struct AccountSettingsSheet: View {
                     }
                     appState.accountStore.updateAccount(updated)
                     Haptics.success()
-                    Task { await appState.refreshActiveAccountMetadata() }
+                    reloadFromNewAddress()
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
@@ -179,30 +184,57 @@ struct AccountSettingsSheet: View {
         }
     }
 
+    private func reloadFromNewAddress() {
+        Task {
+            await appState.accountStore.resolveActiveEndpoint()
+            appState.timelineReloadToken = UUID()
+            await appState.refreshActiveAccountMetadata()
+        }
+    }
+
     private func serverStatusSection(_ account: ServerAccount) -> some View {
-        Section("Library & Server") {
-            LabeledContent("Photos", value: appState.statistics.images.formatted())
-            LabeledContent("Videos", value: appState.statistics.videos.formatted())
+        Section {
+            LabeledContent("Photos", value: appState.statistics?.images.formatted() ?? "–")
+            LabeledContent("Videos", value: appState.statistics?.videos.formatted() ?? "–")
 
             if let version = appState.serverAbout?.version ?? account.serverVersion {
                 LabeledContent("Immich Server", value: version)
             }
 
-            if let storage = appState.serverStorage {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Server Storage")
-                        Spacer()
-                        Text("\(storage.diskUse) of \(storage.diskSize)")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    ProgressView(value: min(max(storage.diskUsagePercentage / 100.0, 0), 1))
-                        .tint(storage.diskUsagePercentage > 85 ? .orange : .accentColor)
-                }
-                .padding(.vertical, 4)
+            if let quota = appState.profile?.quotaSizeInBytes {
+                let used = appState.profile?.quotaUsageInBytes ?? 0
+                storageRow(
+                    "Your Storage",
+                    value: "\(used.formatted(.byteCount(style: .binary))) of \(quota.formatted(.byteCount(style: .binary)))",
+                    fraction: quota > 0 ? Double(used) / Double(quota) : 1
+                )
+            } else if let storage = appState.serverStorage {
+                storageRow(
+                    "Server Storage",
+                    value: "\(storage.diskUse) of \(storage.diskSize)",
+                    fraction: storage.diskUsagePercentage / 100
+                )
             }
+        } header: {
+            Text("Library & Server")
+        } footer: {
+            Text("The numbers include archived photos and videos.")
         }
+    }
+
+    private func storageRow(_ title: String, value: String, fraction: Double) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(value)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            ProgressView(value: min(max(fraction, 0), 1))
+                .tint(fraction > 0.85 ? .orange : .accentColor)
+        }
+        .padding(.vertical, 4)
     }
 
     private var uploadSection: some View {
@@ -215,9 +247,9 @@ struct AccountSettingsSheet: View {
                 HStack {
                     Label("Automatic Photo Backup", systemImage: "icloud.and.arrow.up.fill")
                     Spacer()
-                    Text(appState.backupService.configuration.isEnabled ? "On" : "Off")
+                    Text(backupState.text)
                         .font(.subheadline)
-                        .foregroundStyle(appState.backupService.configuration.isEnabled ? .green : .secondary)
+                        .foregroundStyle(backupState.color)
                 }
             }
 
@@ -238,8 +270,14 @@ struct AccountSettingsSheet: View {
         }
     }
 
-    private var preferencesSection: some View {
-        Section("Preferences & Privacy") {
+    private var backupState: (text: String, color: Color) {
+        let backup = appState.backupService
+        if backup.pausedUntil != nil { return ("Paused", .orange) }
+        return backup.configuration.isEnabled ? ("On", .green) : ("Off", .secondary)
+    }
+
+    private var partnersSection: some View {
+        Section {
             Toggle(isOn: Binding(
                 get: { appState.showPartnerPhotos },
                 set: { next in
@@ -250,6 +288,46 @@ struct AccountSettingsSheet: View {
                 Label("Show Partner Photos", systemImage: "person.2")
             }
 
+            if appState.showPartnerPhotos {
+                ForEach(appState.partners) { partner in
+                    Toggle(partner.name.isEmpty ? partner.email : partner.name, isOn: Binding(
+                        get: { pendingPartners[partner.id] ?? partner.inTimeline ?? false },
+                        set: { next in setInTimeline(next, partner: partner) }
+                    ))
+                    .disabled(pendingPartners[partner.id] != nil)
+                }
+            }
+        } header: {
+            Text("Partner Photos")
+        } footer: {
+            Text(appState.showPartnerPhotos
+                ? "Your timeline shows the photos of everyone switched on here. The choice for each person is saved on the server and also applies to Immich’s web app."
+                : "These people share their library with you. Turn this on to see their photos between your own.")
+        }
+    }
+
+    private func setInTimeline(_ inTimeline: Bool, partner: Partner) {
+        guard let client = appState.activeClient, let accountID = appState.activeAccount?.id else { return }
+        Haptics.selection()
+        pendingPartners[partner.id] = inTimeline
+        Task {
+            defer { pendingPartners[partner.id] = nil }
+            do {
+                let updated = try await client.updatePartner(id: partner.id, inTimeline: inTimeline)
+                guard appState.activeAccount?.id == accountID else { return }
+                if let index = appState.partners.firstIndex(where: { $0.id == updated.id }) {
+                    appState.partners[index] = updated
+                }
+                appState.timelineReloadToken = UUID()
+            } catch {
+                Haptics.error()
+                appState.showError(error)
+            }
+        }
+    }
+
+    private var preferencesSection: some View {
+        Section("Preferences & Privacy") {
             Toggle(isOn: $hapticsEnabled) {
                 Label("Haptic Feedback", systemImage: "hand.tap")
             }

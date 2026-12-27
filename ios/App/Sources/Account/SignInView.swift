@@ -26,6 +26,9 @@ struct SignInView: View {
     @State private var errorMessage: String?
 
     @State private var oauthController = OAuthSessionController()
+    /// Renews the active account instead of adding a server.
+    @State private var isRenewing = false
+    @FocusState private var isServerFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -66,23 +69,25 @@ struct SignInView: View {
                             .transition(.move(edge: .top).combined(with: .opacity))
                         }
 
-                        Button {
-                            Task { await submit() }
-                        } label: {
-                            HStack(spacing: 10) {
-                                if isSubmitting {
-                                    ProgressView()
-                                        .tint(.white)
+                        if !isPasswordRefused {
+                            Button {
+                                Task { await submit() }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    if isSubmitting {
+                                        ProgressView()
+                                            .tint(.white)
+                                    }
+                                    Text(isSubmitting ? "Connecting…" : "Sign In")
+                                        .fontWeight(.semibold)
                                 }
-                                Text(isSubmitting ? "Connecting…" : "Sign In")
-                                    .fontWeight(.semibold)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                            .disabled(!canSubmit || isSubmitting || isRunningOAuth)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .disabled(!canSubmit || isSubmitting || isRunningOAuth)
 
                         if detectedFeatures?.oauth == true {
                             oauthSignInButton
@@ -106,9 +111,11 @@ struct SignInView: View {
                     serverURLInput = account.serverURL.absoluteString
                     email = account.email
                     authMode = account.authMethod
+                    isRenewing = true
+                    Task { await probeServer() }
                 }
             }
-            .navigationTitle(isModal ? "Add Server" : "")
+            .navigationTitle(isModal ? (isRenewing ? "Sign In Again" : "Add Server") : "")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if isModal {
@@ -165,6 +172,14 @@ struct SignInView: View {
                         .autocorrectionDisabled()
                         .textContentType(.URL)
                         .submitLabel(.next)
+                        .focused($isServerFocused)
+                        // The server decides which ways to sign in are offered below.
+                        .onChange(of: isServerFocused) { _, isFocused in
+                            guard !isFocused, detectedVersion == nil,
+                                  !serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            else { return }
+                            Task { await probeServer() }
+                        }
                         .onChange(of: serverURLInput) { _, _ in
                             detectedVersion = nil
                             detectedFeatures = nil
@@ -225,7 +240,15 @@ struct SignInView: View {
             }
 
             VStack(spacing: 0) {
-                if authMode == .sessionToken {
+                if isPasswordRefused {
+                    Text(detectedFeatures?.oauth == true
+                        ? "This server does not accept email and password. Use the button below."
+                        : "This server does not accept email and password. Use an API key.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                } else if authMode == .sessionToken {
                     HStack(spacing: 10) {
                         Image(systemName: "envelope")
                             .foregroundStyle(.secondary)
@@ -304,6 +327,10 @@ struct SignInView: View {
             .frame(maxWidth: 380)
     }
 
+    private var isPasswordRefused: Bool {
+        authMode == .sessionToken && detectedFeatures?.passwordLogin == false
+    }
+
     private var canSubmit: Bool {
         guard !serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         switch authMode {
@@ -315,6 +342,8 @@ struct SignInView: View {
     }
 
     private func probeServer() async {
+        guard !isCheckingServer else { return }
+        let input = serverURLInput
         errorMessage = nil
         isCheckingServer = true
         defer { isCheckingServer = false }
@@ -328,6 +357,8 @@ struct SignInView: View {
             let version = try await verTask
             let features = await featTask
             let config = await cfgTask
+            // The answer of an address that has been changed meanwhile.
+            guard input == serverURLInput else { return }
             withAnimation(.snappy) {
                 detectedVersion = version
                 detectedFeatures = features
@@ -335,6 +366,7 @@ struct SignInView: View {
             }
             Haptics.success()
         } catch {
+            guard input == serverURLInput else { return }
             detectedVersion = nil
             detectedFeatures = nil
             detectedConfig = nil
@@ -442,6 +474,8 @@ struct SignInView: View {
             if isModal {
                 dismiss()
             }
+        } catch is CancellationError {
+            // The user closed the provider's window.
         } catch {
             withAnimation(.snappy) {
                 errorMessage = error.localizedDescription

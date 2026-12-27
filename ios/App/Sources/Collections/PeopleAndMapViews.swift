@@ -15,11 +15,13 @@ struct PeopleGridView: View {
     var body: some View {
         Group {
             if appState.people.isEmpty {
-                ContentUnavailableView(
-                    "No People Found",
-                    systemImage: "person.2",
-                    description: Text("Faces recognized by your Immich server will appear here.")
-                )
+                ListPlaceholder(list: .people) {
+                    ContentUnavailableView(
+                        "No People Found",
+                        systemImage: "person.2",
+                        description: Text("Faces recognized by your Immich server will appear here.")
+                    )
+                }
             } else {
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: 20) {
@@ -32,7 +34,8 @@ struct PeopleGridView: View {
                                         resourceID: person.id,
                                         variant: .personThumbnail,
                                         thumbhash: nil,
-                                        maxPixelSize: 240
+                                        maxPixelSize: 240,
+                                        version: person.updatedAt
                                     )
                                     .frame(width: 88, height: 88)
                                     .clipShape(Circle())
@@ -61,16 +64,29 @@ struct PeopleGridView: View {
 // MARK: - Interactive Map Explorer (Viewport-Clustered for 100k+ Photos)
 
 private struct MapPhotoCluster: Identifiable, Equatable, Sendable {
-    let id: String
+    /// All markers of the map; the array is shared, not copied, between the clusters.
+    let markers: [LightwellCore.MapMarker]
+    /// The cluster's own ones in `markers`, newest first and never empty.
+    var positions: [Int]
+    /// The place names all photos have in common, the most precise one first.
+    let placeNames: [String]
     let latitude: Double
     let longitude: Double
-    let representative: LightwellCore.MapMarker
-    let count: Int
-    let sampleMarkers: [LightwellCore.MapMarker]
     let minLat: Double
     let maxLat: Double
     let minLon: Double
     let maxLon: Double
+
+    var representative: LightwellCore.MapMarker { markers[positions[0]] }
+    var count: Int { positions.count }
+    var id: String { "\(representative.id)-\(count)" }
+
+    /// Nil when nothing is left.
+    func removing(_ isRemoved: (LightwellCore.MapMarker) -> Bool) -> MapPhotoCluster? {
+        var copy = self
+        copy.positions.removeAll { isRemoved(markers[$0]) }
+        return copy.positions.isEmpty ? nil : copy
+    }
 
     var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
@@ -104,7 +120,7 @@ private struct MapPhotoCluster: Identifiable, Equatable, Sendable {
     }
 
     static func == (lhs: MapPhotoCluster, rhs: MapPhotoCluster) -> Bool {
-        lhs.id == rhs.id && lhs.count == rhs.count
+        lhs.id == rhs.id
     }
 }
 
@@ -143,26 +159,36 @@ private enum MapClusterEngine {
     }
 
     struct Bucket {
-        var representative: LightwellCore.MapMarker
-        var count: Int
+        var positions: [Int]
+        var city: String?
+        var state: String?
+        var country: String?
         var sumLat: Double
         var sumLon: Double
         var minLat: Double
         var maxLat: Double
         var minLon: Double
         var maxLon: Double
-        var samples: [LightwellCore.MapMarker]
 
-        mutating func add(_ marker: LightwellCore.MapMarker) {
-            count += 1
+        init(_ marker: LightwellCore.MapMarker, at position: Int) {
+            positions = [position]
+            (city, state, country) = (marker.city, marker.state, marker.country)
+            (sumLat, minLat, maxLat) = (marker.lat, marker.lat, marker.lat)
+            (sumLon, minLon, maxLon) = (marker.lon, marker.lon, marker.lon)
+        }
+
+        mutating func add(_ marker: LightwellCore.MapMarker, at position: Int) {
+            positions.append(position)
+            // Keep only the names shared by all; equal cities in different states are not the same one.
+            if marker.country != country { country = nil; state = nil; city = nil }
+            if marker.state != state { state = nil; city = nil }
+            if marker.city != city { city = nil }
             sumLat += marker.lat
             sumLon += marker.lon
             minLat = min(minLat, marker.lat)
             maxLat = max(maxLat, marker.lat)
             minLon = min(minLon, marker.lon)
             maxLon = max(maxLon, marker.lon)
-            // Enough to browse; the strip on the card shows the first few.
-            if samples.count < 1000 { samples.append(marker) }
         }
     }
 
@@ -180,43 +206,44 @@ private enum MapClusterEngine {
             if marker.lon < minLon { minLon = marker.lon }
             if marker.lon > maxLon { maxLon = marker.lon }
         }
+        let latDelta = max((maxLat - minLat) * 1.25, 0.05)
+        let lonDelta = max((maxLon - minLon) * 1.25, 0.05)
+        // More than fits on the screen: the middle may be an empty ocean, so start where most photos are.
+        if latDelta > 115 || lonDelta > 140 {
+            let world = MapViewport(centerLat: 0, centerLon: 0, latDelta: 180, lonDelta: 360)
+            if let largest = cluster(markers: markers, in: world).first {
+                let region = largest.zoomRegion
+                return MapViewport(
+                    centerLat: region.center.latitude,
+                    centerLon: region.center.longitude,
+                    latDelta: max(region.span.latitudeDelta, 0.05),
+                    lonDelta: max(region.span.longitudeDelta, 0.05)
+                )
+            }
+        }
         return MapViewport(
             centerLat: (minLat + maxLat) / 2.0,
             centerLon: (minLon + maxLon) / 2.0,
-            latDelta: min(max((maxLat - minLat) * 1.25, 0.05), 115.0),
-            lonDelta: min(max((maxLon - minLon) * 1.25, 0.05), 140.0)
+            latDelta: latDelta,
+            lonDelta: lonDelta
         )
     }
 
-    static func cluster(
-        markers: [LightwellCore.MapMarker],
-        in viewport: MapViewport,
-        maxClusters: Int = 36
-    ) -> [MapPhotoCluster] {
-        guard !markers.isEmpty else { return [] }
-
-        let filterByBounds = viewport.latDelta < 110 && viewport.lonDelta < 240
+    /// The largest cluster first. The grid has about 80 cells including the margin, which bounds their number.
+    static func cluster(markers: [LightwellCore.MapMarker], in viewport: MapViewport) -> [MapPhotoCluster] {
         let latMargin = viewport.latDelta * 0.65
         let lonMargin = viewport.lonDelta * 0.65
-        let boundMinLat = viewport.centerLat - latMargin
-        let boundMaxLat = viewport.centerLat + latMargin
-        let boundMinLon = viewport.centerLon - lonMargin
-        let boundMaxLon = viewport.centerLon + lonMargin
-
         let cellLat = max(viewport.latDelta / 6.5, 0.00025)
         let cellLon = max(viewport.lonDelta / 4.8, 0.00025)
 
         var buckets: [Bucket] = []
         var indexByCell: [CellKey: Int] = [:]
 
-        for marker in markers {
-            if filterByBounds {
-                if marker.lat < boundMinLat || marker.lat > boundMaxLat
-                    || marker.lon < boundMinLon || marker.lon > boundMaxLon
-                {
-                    continue
-                }
-            }
+        for (position, marker) in markers.enumerated() {
+            // The remainder also finds photos on the other side of the date line.
+            guard abs(marker.lat - viewport.centerLat) <= latMargin,
+                  abs((marker.lon - viewport.centerLon).remainder(dividingBy: 360)) <= lonMargin
+            else { continue }
 
             let key = CellKey(
                 x: Int(floor(marker.lon / cellLon)),
@@ -224,42 +251,30 @@ private enum MapClusterEngine {
             )
 
             if let index = indexByCell[key] {
-                // In place: copying the bucket out would copy its markers for every photo.
-                buckets[index].add(marker)
+                // In place: copying the bucket out would copy its positions for every photo.
+                buckets[index].add(marker, at: position)
             } else {
                 indexByCell[key] = buckets.count
-                buckets.append(Bucket(
-                    representative: marker,
-                    count: 1,
-                    sumLat: marker.lat,
-                    sumLon: marker.lon,
-                    minLat: marker.lat,
-                    maxLat: marker.lat,
-                    minLon: marker.lon,
-                    maxLon: marker.lon,
-                    samples: [marker]
-                ))
+                buckets.append(Bucket(marker, at: position))
             }
         }
 
-        let sorted = buckets
-            .sorted { $0.count > $1.count }
-            .prefix(maxClusters)
-
-        return sorted.map { bucket in
-            MapPhotoCluster(
-                id: "\(bucket.representative.id)-\(bucket.count)",
-                latitude: bucket.sumLat / Double(bucket.count),
-                longitude: bucket.sumLon / Double(bucket.count),
-                representative: bucket.representative,
-                count: bucket.count,
-                sampleMarkers: bucket.samples,
-                minLat: bucket.minLat,
-                maxLat: bucket.maxLat,
-                minLon: bucket.minLon,
-                maxLon: bucket.maxLon
-            )
-        }
+        return buckets
+            .sorted { $0.positions.count > $1.positions.count }
+            .map { bucket in
+                let count = Double(bucket.positions.count)
+                return MapPhotoCluster(
+                    markers: markers,
+                    positions: bucket.positions,
+                    placeNames: [bucket.city, bucket.state, bucket.country].compactMap { $0 }.filter { !$0.isEmpty },
+                    latitude: bucket.sumLat / count,
+                    longitude: bucket.sumLon / count,
+                    minLat: bucket.minLat,
+                    maxLat: bucket.maxLat,
+                    minLon: bucket.minLon,
+                    maxLon: bucket.maxLon
+                )
+            }
     }
 }
 
@@ -271,16 +286,22 @@ struct MapExploreView: View {
     @State private var clusters: [MapPhotoCluster] = []
     @State private var selectedCluster: MapPhotoCluster?
     @State private var isInitializing = true
+    @State private var isOnScreen = false
     @State private var clusterTask: Task<Void, Never>?
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            if appState.mapMarkers.isEmpty && !isInitializing {
-                ContentUnavailableView(
-                    "No Geotagged Photos",
-                    systemImage: "map",
-                    description: Text("Photos with GPS coordinates will appear on this map.")
-                )
+            if appState.mapMarkers.isEmpty {
+                ListPlaceholder(list: .map) {
+                    ContentUnavailableView(
+                        "No Geotagged Photos",
+                        systemImage: "map",
+                        description: Text("Photos with GPS coordinates will appear on this map.")
+                    )
+                }
+            } else if isInitializing {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 Map(position: $cameraPosition) {
                     ForEach(clusters) { cluster in
@@ -320,22 +341,27 @@ struct MapExploreView: View {
         .navigationTitle("Map")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: appState.mapMarkers) {
+            if let cluster = selectedCluster {
+                let current = Set(appState.mapMarkers)
+                selectedCluster = cluster.removing { !current.contains($0) }
+            }
             if !isInitializing, let visibleRegion { scheduleClusterUpdate(for: visibleRegion) }
         }
+        .onChange(of: appState.lastChange) { _, change in
+            if let change { apply(change) }
+        }
         .task {
-            if appState.mapMarkers.isEmpty {
-                await appState.refreshActiveAccountMetadata()
-            }
+            await appState.refreshMapMarkersIfNeeded()
+        }
+        .task(id: appState.mapMarkers.isEmpty) {
             let markers = appState.mapMarkers
-            guard !markers.isEmpty else {
-                isInitializing = false
-                return
-            }
+            guard isInitializing, !markers.isEmpty else { return }
             let (initialViewport, initialClusters) = await Task.detached(priority: .userInitiated) {
                 let viewport = MapClusterEngine.initialViewport(for: markers)
                 let computed = MapClusterEngine.cluster(markers: markers, in: viewport)
                 return (viewport, computed)
             }.value
+            guard !Task.isCancelled else { return }
 
             let region = initialViewport.region
             visibleRegion = region
@@ -343,8 +369,23 @@ struct MapExploreView: View {
             clusters = initialClusters
             isInitializing = false
         }
+        .onAppear { isOnScreen = true }
         .onDisappear {
+            isOnScreen = false
             clusterTask?.cancel()
+        }
+    }
+
+    private func apply(_ change: LibraryChange) {
+        switch change.kind {
+        case .favorite:
+            break
+        case _ where change.removesFromLibrary:
+            selectedCluster = selectedCluster?.removing { change.assetIDs.contains($0.id) }
+        default:
+            // Off screen, the next opening fetches them.
+            guard isOnScreen else { return }
+            Task { await appState.refreshMapMarkersIfNeeded() }
         }
     }
 
@@ -382,19 +423,15 @@ struct MapExploreView: View {
     }
 
     private func selectedClusterCard(_ cluster: MapPhotoCluster) -> some View {
-        let marker = cluster.representative
-        return VStack(spacing: 12) {
+        VStack(spacing: 12) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(marker.city ?? marker.country ?? "Photo Location")
+                    Text(cluster.placeNames.first ?? (cluster.count == 1 ? "Photo Location" : "Photos in This Area"))
                         .font(.headline)
                         .lineLimit(1)
-                    let locationSub = [marker.state, marker.country]
-                        .compactMap { $0 }
-                        .filter { !$0.isEmpty }
-                        .joined(separator: ", ")
-                    let countText = cluster.count == 1 ? "1 photo" : "\(cluster.count.formatted()) photos"
-                    Text(locationSub.isEmpty ? countText : "\(locationSub) • \(countText)")
+                    let otherNames = cluster.placeNames.dropFirst().joined(separator: ", ")
+                    let countText = counted(cluster.count, "photo")
+                    Text(otherNames.isEmpty ? countText : "\(otherNames) • \(countText)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -417,7 +454,7 @@ struct MapExploreView: View {
                 }
 
                 Button(cluster.count == 1 ? "Open" : "View") {
-                    openClusterViewer(cluster, startIndex: 0)
+                    openClusterViewer(cluster, at: cluster.representative)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -431,12 +468,12 @@ struct MapExploreView: View {
                 }
             }
 
-            if cluster.sampleMarkers.count > 1 {
+            if cluster.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(Array(cluster.sampleMarkers.prefix(8).enumerated()), id: \.element.id) { idx, item in
+                        ForEach(cluster.positions.prefix(8).map { cluster.markers[$0] }) { item in
                             Button {
-                                openClusterViewer(cluster, startIndex: idx)
+                                openClusterViewer(cluster, at: item)
                             } label: {
                                 AsyncAssetImage(
                                     resourceID: item.id,
@@ -458,19 +495,38 @@ struct MapExploreView: View {
         .shadow(color: .black.opacity(0.18), radius: 14, y: 5)
     }
 
-    private func openClusterViewer(_ cluster: MapPhotoCluster, startIndex: Int) {
-        let items = cluster.sampleMarkers.map {
-            TimelineItem(
-                id: $0.id,
+    /// Hands the viewer the first photos; it asks for the others while swiping.
+    private func openClusterViewer(_ cluster: MapPhotoCluster, at marker: LightwellCore.MapMarker) {
+        let items = viewerItems(of: cluster, positions: cluster.positions.prefix(Self.viewerPageSize))
+        appState.activeViewer = ViewerPresentation(
+            items: items,
+            initialIndex: items.firstIndex { $0.id == marker.id } ?? 0,
+            loadMore: { edge, assetID in
+                guard edge == .end,
+                      let last = cluster.positions.firstIndex(where: { cluster.markers[$0].id == assetID })
+                else { return [] }
+                // Photos trashed since then must not come back.
+                let current = Set(appState.mapMarkers.map(\.id))
+                let rest = cluster.positions[(last + 1)...].lazy.filter { current.contains(cluster.markers[$0].id) }
+                return viewerItems(of: cluster, positions: rest.prefix(Self.viewerPageSize))
+            }
+        )
+    }
+
+    private static let viewerPageSize = 200
+
+    private func viewerItems(of cluster: MapPhotoCluster, positions: some Sequence<Int>) -> [TimelineItem] {
+        positions.map { position in
+            let marker = cluster.markers[position]
+            return TimelineItem(
+                id: marker.id,
                 fileCreatedAt: "",
                 isFavorite: false,
                 isVideo: false,
-                city: $0.city,
-                country: $0.country
+                city: marker.city,
+                country: marker.country
             )
         }
-        let safeIndex = min(max(startIndex, 0), max(items.count - 1, 0))
-        appState.activeViewer = ViewerPresentation(items: items, initialIndex: safeIndex)
     }
 }
 
@@ -550,21 +606,32 @@ struct MemoryCardView: View {
 }
 
 struct MemoryStoryView: View {
+    @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
     let memory: Memory
 
+    @State private var assets: [Asset]
+    @State private var viewer: ViewerPresentation?
     @State private var index = 0
     @State private var segmentProgress: Double = 0
     @State private var isPaused = false
+    @State private var pressedAt: Date?
 
     private let slideDuration: TimeInterval = 4.5
+
+    init(memory: Memory) {
+        self.memory = memory
+        _assets = State(initialValue: memory.assets)
+    }
+
+    private var isHeld: Bool { isPaused || viewer != nil }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            if memory.assets.indices.contains(index) {
-                let asset = memory.assets[index]
+            if assets.indices.contains(index) {
+                let asset = assets[index]
                 AsyncAssetImage(
                     resourceID: asset.id,
                     variant: .preview,
@@ -575,25 +642,35 @@ struct MemoryStoryView: View {
                 .id(asset.id)
                 .transition(.opacity)
                 .ignoresSafeArea()
+
+                if asset.isVideo {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 64))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, .black.opacity(0.45))
+                        .accessibilityHidden(true)
+                }
             }
 
-            // Left / Right tap zones + press-and-hold pause
-            HStack(spacing: 0) {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture { stepBackward() }
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture { stepForward() }
+            // Tap zones at the sides to step, in the middle to open, press-and-hold to pause.
+            GeometryReader { geo in
+                HStack(spacing: 0) {
+                    tapZone("Previous") { stepBackward() }
+                        .frame(width: geo.size.width * 0.25)
+                    tapZone(currentIsVideo ? "Play Video" : "Open Photo") { openCurrent() }
+                    tapZone("Next") { stepForward() }
+                        .frame(width: geo.size.width * 0.25)
+                }
             }
             .onLongPressGesture(minimumDuration: 0.25, pressing: { pressing in
                 isPaused = pressing
+                if pressing { pressedAt = Date() }
             }, perform: {})
 
             VStack(spacing: 12) {
                 // Animated segmented story progress bar
                 HStack(spacing: 4) {
-                    ForEach(0..<max(memory.assets.count, 1), id: \.self) { idx in
+                    ForEach(0..<max(assets.count, 1), id: \.self) { idx in
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
                                 Capsule()
@@ -631,6 +708,7 @@ struct MemoryStoryView: View {
                             .frame(width: 36, height: 36)
                             .background(.ultraThinMaterial, in: Circle())
                     }
+                    .accessibilityLabel("Close")
                 }
                 .padding(.horizontal, 16)
 
@@ -638,13 +716,22 @@ struct MemoryStoryView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .task(id: "\(index)-\(isPaused)") {
-            guard !isPaused, !memory.assets.isEmpty else { return }
+        .fullScreenCover(item: $viewer, onDismiss: {
+            if assets.isEmpty { dismiss() }
+        }) { presentation in
+            AssetViewerView(presentation: presentation)
+                .presentationBackground(.clear)
+        }
+        .onChange(of: appState.lastChange) { _, change in
+            if let change { apply(change) }
+        }
+        .task(id: "\(index)-\(isHeld)") {
+            guard !isHeld, !assets.isEmpty else { return }
             let tickMs: UInt64 = 50
             let increment = (Double(tickMs) / 1000.0) / slideDuration
-            while !Task.isCancelled && !isPaused {
+            while !Task.isCancelled && !isHeld {
                 try? await Task.sleep(for: .milliseconds(Int(tickMs)))
-                guard !Task.isCancelled, !isPaused else { break }
+                guard !Task.isCancelled, !isHeld else { break }
                 if segmentProgress + increment >= 1.0 {
                     stepForward()
                     break
@@ -661,9 +748,52 @@ struct MemoryStoryView: View {
         return min(max(segmentProgress, 0), 1)
     }
 
+    private var currentIsVideo: Bool { assets.indices.contains(index) && assets[index].isVideo }
+
+    private func tapZone(_ label: String, action: @escaping () -> Void) -> some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .onTapGesture {
+                // Letting go after holding to pause is not a tap.
+                let heldFor = pressedAt.map { Date().timeIntervalSince($0) } ?? 0
+                pressedAt = nil
+                if heldFor < 0.5 { action() }
+            }
+            .accessibilityElement()
+            .accessibilityLabel(label)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { action() }
+    }
+
+    private func openCurrent() {
+        guard assets.indices.contains(index) else { return }
+        Haptics.selection()
+        viewer = ViewerPresentation(items: assets.map { TimelineItem(asset: $0) }, initialIndex: index)
+    }
+
+    /// Photos can be deleted, edited or favorited in the viewer opened from here.
+    private func apply(_ change: LibraryChange) {
+        if change.kind == .edited, let client = appState.activeClient {
+            Task {
+                let fresh = await assets.refetched(change.assetIDs, client: client)
+                assets.replace(with: fresh)
+            }
+            return
+        }
+        let currentID = assets.indices.contains(index) ? assets[index].id : nil
+        guard assets.update(after: change, visibility: .timeline) > 0 else { return }
+        if let position = assets.firstIndex(where: { $0.id == currentID }) {
+            index = position
+        } else {
+            index = min(index, max(assets.count - 1, 0))
+            segmentProgress = 0
+        }
+        if assets.isEmpty, viewer == nil { dismiss() }
+    }
+
     private func stepForward() {
         Haptics.selection()
-        if index + 1 < memory.assets.count {
+        if index + 1 < assets.count {
             withAnimation(.easeInOut(duration: 0.22)) {
                 index += 1
                 segmentProgress = 0
@@ -694,92 +824,174 @@ struct VideosScreen: View {
     @State private var videos: [Asset] = []
     @State private var isLoading = false
     @State private var nextPage: Int? = 1
+    @State private var answeredNextPage: Int?
+    @State private var removedCount = 0
     @State private var errorMessage: String?
+    /// Changes with every request, so the answer of a page asked for before a refresh is dropped.
+    @State private var loadID = UUID()
 
+    private let pageSize = 120
     private let columns = [
         GridItem(.adaptive(minimum: 112, maximum: 180), spacing: 2)
     ]
 
     var body: some View {
         Group {
-            if isLoading && videos.isEmpty {
-                ProgressView("Loading Videos…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if videos.isEmpty {
-                ContentUnavailableView(
-                    "No Videos",
-                    systemImage: "video",
-                    description: Text(errorMessage ?? "Videos in your Immich library will appear here.")
-                )
+            if videos.isEmpty {
+                if let errorMessage {
+                    ContentUnavailableView {
+                        Label("Unable to Load Videos", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        retryButton.buttonStyle(.borderedProminent)
+                    }
+                } else if nextPage != nil {
+                    ProgressView("Loading Videos…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        // Page after page while they hold only partners' hidden videos; ends with this screen.
+                        .task(id: nextPage) { await load() }
+                } else {
+                    ContentUnavailableView(
+                        "No Videos",
+                        systemImage: "video",
+                        description: Text("Videos in your Immich library will appear here.")
+                    )
+                }
             } else {
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: 2) {
-                        ForEach(Array(videos.enumerated()), id: \.element.id) { idx, asset in
-                            Button {
-                                let items = videos.map { TimelineItem(asset: $0) }
-                                appState.activeViewer = ViewerPresentation(items: items, initialIndex: idx)
-                            } label: {
-                                Color.clear
-                                    .aspectRatio(1, contentMode: .fit)
-                                    .overlay {
-                                        AsyncAssetImage(
-                                            resourceID: asset.id,
-                                            variant: .thumbnail,
-                                            thumbhash: asset.thumbhash,
-                                            maxPixelSize: 360
-                                        )
-                                    }
-                                    .overlay(alignment: .bottomTrailing) {
-                                        if let dur = asset.duration, dur.seconds > 0 {
-                                            Text(dur.formattedBadge)
-                                                .font(.caption2.monospacedDigit().weight(.semibold))
-                                                .foregroundStyle(.white)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                                .padding(6)
-                                        }
-                                    }
-                                    .clipped()
+                        Section {
+                            ForEach(Array(videos.enumerated()), id: \.element.id) { idx, asset in
+                                videoCell(asset, at: idx)
                             }
-                            .buttonStyle(.plain)
-                            .onAppear {
-                                if idx >= videos.count - 12 { Task { await loadNextPage() } }
-                            }
+                        } footer: {
+                            if nextPage != nil { nextPageRow }
                         }
                     }
                 }
             }
         }
         .navigationTitle("Videos")
-        .navigationBarTitleDisplayMode(.inline)
-        .task {
-            if videos.isEmpty { await loadNextPage() }
-        }
+        .navigationBarTitleDisplayMode(.large)
         .refreshable {
-            await reload()
+            await load(fromStart: true)
+        }
+        .onChange(of: appState.showPartnerPhotos) {
+            Task { await load(fromStart: true) }
+        }
+        .onChange(of: appState.lastChange) { _, change in
+            if let change { apply(change) }
         }
     }
 
-    private func reload() async {
-        guard !isLoading else { return }
-        nextPage = 1
-        await loadNextPage()
+    private func videoCell(_ asset: Asset, at idx: Int) -> some View {
+        Button {
+            let items = videos.map { TimelineItem(asset: $0) }
+            appState.activeViewer = ViewerPresentation(items: items, initialIndex: idx)
+        } label: {
+            Color.clear
+                .aspectRatio(1, contentMode: .fit)
+                .overlay {
+                    AsyncAssetImage(
+                        resourceID: asset.id,
+                        variant: .thumbnail,
+                        thumbhash: asset.thumbhash,
+                        maxPixelSize: 360,
+                        isPrivate: asset.effectiveVisibility == .locked
+                    )
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if let dur = asset.duration, dur.seconds > 0 {
+                        Text(dur.formattedBadge)
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .padding(6)
+                    }
+                }
+                .clipped()
+        }
+        .buttonStyle(.plain)
+        .onAppear {
+            if idx >= videos.count - 12, errorMessage == nil { Task { await load() } }
+        }
     }
 
-    private func loadNextPage() async {
-        guard !isLoading, let page = nextPage, let client = appState.activeClient else { return }
+    private var retryButton: some View {
+        Button("Try Again") {
+            errorMessage = nil
+            Task { await load() }
+        }
+    }
+
+    @ViewBuilder
+    private var nextPageRow: some View {
+        if let errorMessage {
+            VStack(spacing: 8) {
+                Text("Unable to load more videos. \(errorMessage)")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                retryButton.buttonStyle(.bordered)
+            }
+            .padding()
+            .frame(maxWidth: .infinity)
+        } else {
+            ProgressView()
+                .padding()
+                .frame(maxWidth: .infinity)
+                // Also loads when the cells above were on screen before the last page arrived.
+                .task(id: nextPage) { await load() }
+        }
+    }
+
+    private func apply(_ change: LibraryChange) {
+        switch change.kind {
+        case .restored, .visibility(.timeline):
+            Task { await load(fromStart: true) }
+        default:
+            let dropped = videos.update(after: change, visibility: .timeline)
+            removedCount += dropped
+            nextPage = answeredNextPage.map { pageAfterRemoving(removedCount, before: $0, pageSize: pageSize) }
+        }
+    }
+
+    /// Goes on to the following pages while everything found is hidden or already listed.
+    private func load(fromStart: Bool = false) async {
+        guard fromStart || !isLoading, let firstPage = fromStart ? 1 : nextPage, let client = appState.activeClient
+        else { return }
+        let id = UUID()
+        loadID = id
         isLoading = true
-        defer { isLoading = false }
+        defer { if loadID == id { isLoading = false } }
+        let known = fromStart ? [] : Set(videos.map(\.id))
         do {
-            let response = try await client.metadataSearch(MetadataSearchRequest(type: .video, page: page, size: 120))
-            let known = page == 1 ? [] : Set(videos.map(\.id))
-            let fresh = response.assets.items.filter { !known.contains($0.id) }
-            videos = page == 1 ? fresh : videos + fresh
-            nextPage = response.assets.nextPage.flatMap(Int.init)
+            var found: [Asset] = []
+            var next: Int? = firstPage
+            var pagesLeft = maxSkippedPages
+            while let page = next, found.isEmpty, pagesLeft > 0 {
+                pagesLeft -= 1
+                let response = try await client.metadataSearch(
+                    MetadataSearchRequest(type: .video, page: page, size: pageSize)
+                )
+                guard loadID == id, !Task.isCancelled else { return }
+                found = response.assets.items.filter { !known.contains($0.id) && appState.isShown($0) }
+                next = response.assets.nextPage.flatMap(Int.init)
+            }
+            videos = fromStart ? found : videos + found
+            nextPage = next
+            (answeredNextPage, removedCount) = (next, 0)
             errorMessage = nil
         } catch {
-            errorMessage = error.localizedDescription
+            guard loadID == id, !Task.isCancelled else { return }
+            if fromStart, !videos.isEmpty {
+                appState.showError(error)
+            } else {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }
